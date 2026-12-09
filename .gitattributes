@@ -1,0 +1,9 @@
+# The project of the visual tests keeps LF endings on every system: the status bar of
+# its pictures shows the line separator.
+tools/visual/project/** text eol=lf
+
+# Files that belong to Arro Data alone: a merge from Arro keeps ours (once per clone:
+# `git config merge.ours.driver true`).
+CLAUDE.md merge=ours
+README.md merge=ours
+docs/DATA-*.md merge=ours
