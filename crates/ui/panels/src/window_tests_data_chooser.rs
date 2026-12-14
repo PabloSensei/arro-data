@@ -65,7 +65,14 @@ fn show(cx: &mut TestAppContext, window: WindowHandle<Workspace>, chosen: &Chose
     });
     window
         .update(cx, |workspace, window, cx| {
-            StatementChooserModal::show(candidates(), on_choose, workspace, window, cx);
+            StatementChooserModal::show(
+                candidates(),
+                CONSOLE.to_owned(),
+                on_choose,
+                workspace,
+                window,
+                cx,
+            );
         })
         .unwrap();
     cx.run_until_parked();

@@ -7,8 +7,11 @@
 //! layer, which hands this crate a [`Launch`].
 
 mod backup;
+mod caret;
+mod chart;
 mod complete;
 mod console;
+mod console_history;
 mod data;
 mod ddl;
 mod diagram;
@@ -17,20 +20,26 @@ mod export;
 mod format;
 mod history;
 mod import;
+mod join;
 mod modify_table;
 mod passwords;
 mod protocol;
 mod quick_doc;
+mod references;
+mod routine;
 mod schema;
 mod session;
 mod snippets;
 mod sources;
+mod trigger;
 
 pub use backup::{
     BackupCommand, BackupTool, DumpFormat, DumpOptions, JdbcTarget, RestoreOptions,
     build_dump_command, build_restore_command, default_dump_tool, default_restore_tool,
     find_cli_tool, parse_jdbc_target,
 };
+pub use caret::identifier_at;
+pub use chart::{CHART_MAX_BARS, ChartData, chart_data, number_of, numeric_columns};
 pub use complete::{
     SqlContext, SqlProblem, SqlSuggestion, SuggestionKind, TableUse, complete, context,
     countable_statement, problems, single_table,
@@ -39,17 +48,24 @@ pub use console::{
     Parameter, asked_parameters, bind_parameters, changes_databases, changes_structure, parameters,
     split_statements, statement_at,
 };
+pub use console_history::{
+    ConsoleHistory, ConsoleRevision, MAX_PER_CONSOLE as MAX_CONSOLE_REVISIONS,
+};
 pub use data::{
-    Cell, DataModel, DataRow, Dialect, NO_KEY, PageQuery, Plan, RowKind, Statement, TableRef, csv,
-    identifying_columns, insert_literal, tsv,
+    Cell, DataModel, DataRow, Dialect, NO_KEY, PageQuery, Plan, RowKind, SortKey, Statement,
+    TableRef, csv, identifying_columns, insert_literal, tsv,
 };
 pub use ddl::{
     CreateDatabaseOptions, create_database_statement, create_database_statement_with_options,
-    create_schema_statement, delete_template, drop_database_statement, drop_schema_statement,
-    drop_statement, insert_template, rename_database_statement, rename_schema_statement,
-    rename_table_statement, select_template, table_ddl, truncate_statement, update_template,
+    create_index_statement, create_schema_statement, create_sequence_statement,
+    create_view_statement, delete_template, drop_database_statement, drop_index_statement,
+    drop_schema_statement, drop_statement, insert_template, rename_database_statement,
+    rename_index_statement, rename_schema_statement, rename_table_statement, select_template,
+    table_ddl, truncate_statement, update_template,
 };
-pub use explain::{ExplainNode, ExplainPlan, explain_statement, plan_of};
+pub use explain::{
+    ExplainNode, ExplainPlan, explain_analyze_statement, explain_statement, plan_of,
+};
 pub use export::{ExportFormat, Exporter, SelectionStats, format_selection, selection_stats};
 pub use format::{FormatOptions, KeywordCase, format_sql, format_sql_range};
 pub use history::{HistoryEntry, HistoryFilter, HistoryStore, MAX_ENTRIES as MAX_HISTORY_ENTRIES};
@@ -57,8 +73,10 @@ pub use import::{
     ColumnMapping, ImportFormat, ImportOptions, ParsedImport, auto_map_columns,
     build_insert_batches, parse_import_file, parse_import_text,
 };
+pub use join::join_statement;
 pub use modify_table::{
-    ColumnDraft, ForeignKeyDraft, IndexDraft, ReferentialAction, TableDraft, diff_table_ddl,
+    ColumnDraft, ForeignKeyDraft, IndexDraft, ReferentialAction, TableDraft, create_table_ddl,
+    diff_table_ddl,
 };
 pub use passwords::{PasswordStore, SystemPasswords, service_of};
 pub use protocol::{Command, Event, PROTOCOL, Param, Value};
@@ -66,6 +84,8 @@ pub use quick_doc::{
     ColumnDoc, ForeignKeyDoc, IndexDoc, QuickDoc, QuickDocKind, QuickDocSummary, QuickDocTarget,
     build_quick_doc,
 };
+pub use references::{ReferencingTable, referencing_tables};
+pub use routine::{RoutineKind, create_routine_statement};
 pub use schema::{
     Column, ColumnKind, ForeignKey, Index, ResultSet, Schema, Table, TableKind, default_schema,
     is_system_schema,
@@ -112,6 +132,7 @@ pub use column_stats::{
     compute_column_stats_from_result, format_stats_summary,
 };
 pub use snippets::{SqlSnippet, builtin_snippets, expand_snippet, matching_snippets};
+pub use trigger::{TriggerEvent, TriggerTiming, create_trigger_statement};
 
 mod generator;
 pub use generator::{

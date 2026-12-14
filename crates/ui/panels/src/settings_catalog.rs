@@ -330,6 +330,8 @@ pub enum SettingField {
     KubectlPath,
     KubeconfigPath,
     DatabasePageRows,
+    /// The rows one statement of the SQL console reads.
+    SqlResultRows,
     ThemeSyncWithOs,
     ThemeLight,
     ThemeDark,
@@ -1069,6 +1071,14 @@ pub const SETTINGS: &[Setting] = &[
         keywords: "database table rows page grid data editor",
     },
     Setting {
+        id: "sql_result_rows",
+        title: "Max rows per query result",
+        page: SettingsPage::Database,
+        kind: SettingKind::Number,
+        field: SettingField::SqlResultRows,
+        keywords: "sql result rows limit query console script database",
+    },
+    Setting {
         id: "icon_set",
         title: "Icons",
         page: SettingsPage::Appearance,
@@ -1602,6 +1612,7 @@ pub fn value(settings: &Settings, id: &str) -> Option<bool> {
         | SettingField::KubectlPath
         | SettingField::KubeconfigPath
         | SettingField::DatabasePageRows
+        | SettingField::SqlResultRows
         | SettingField::ThemeLight
         | SettingField::ThemeDark
         | SettingField::IconSet
@@ -1825,6 +1836,7 @@ pub fn toggle(settings: &mut Settings, id: &str) -> bool {
             | SettingField::KubectlPath
             | SettingField::KubeconfigPath
             | SettingField::DatabasePageRows
+            | SettingField::SqlResultRows
             | SettingField::ThemeLight
             | SettingField::ThemeDark
             | SettingField::IconSet
@@ -1857,6 +1869,7 @@ pub fn number(settings: &Settings, id: &str) -> Option<f32> {
         SettingField::CompletionDelay => Some(settings.completion_delay_ms as f32),
         SettingField::HttpTimeout => Some(settings.http_timeout_seconds as f32),
         SettingField::DatabasePageRows => Some(settings.database_page_rows as f32),
+        SettingField::SqlResultRows => Some(settings.sql_result_rows as f32),
         SettingField::MemoryLowMegabytes => Some(settings.memory_low_megabytes as f32),
         SettingField::MemoryLowPercent => Some(settings.memory_low_percent),
         _ => None,
@@ -1876,7 +1889,9 @@ pub fn number_label(settings: &Settings, id: &str) -> Option<String> {
         SettingField::UiScale | SettingField::LineSpacing => format!("{value:.1}"),
         SettingField::CompletionDelay => format!("{value} ms"),
         SettingField::HttpTimeout => format!("{value} s"),
-        SettingField::DatabasePageRows => format!("{value} rows"),
+        SettingField::DatabasePageRows | SettingField::SqlResultRows => {
+            format!("{value} rows")
+        }
         SettingField::MemoryLowMegabytes => format!("{value} MB"),
         SettingField::MemoryLowPercent => format!("{value} %"),
         _ => format!("{value}"),
@@ -1947,6 +1962,14 @@ pub fn adjust_number(settings: &mut Settings, id: &str, delta: f32) -> bool {
                 workspace::MAX_DATABASE_PAGE_ROWS as f32,
             ) as u32;
             settings.database_page_rows = value;
+        }
+        SettingField::SqlResultRows => {
+            let value = update(
+                settings.sql_result_rows as f32,
+                1.,
+                workspace::MAX_SQL_RESULT_ROWS as f32,
+            ) as u32;
+            settings.sql_result_rows = value;
         }
         SettingField::MemoryLowMegabytes => {
             let value = update(
@@ -2546,6 +2569,52 @@ mod tests {
         assert_eq!(
             super::number_label(&settings, "memory_low_megabytes").as_deref(),
             Some("512 MB")
+        );
+    }
+
+    #[test]
+    fn the_sql_result_rows_setting_reads_and_changes_the_console_limit() {
+        let mut settings = Settings::default();
+        let setting = find("sql_result_rows").expect("the console limit is a setting");
+        assert_eq!(setting.page, super::SettingsPage::Database);
+        assert_eq!(setting.kind, SettingKind::Number);
+        assert_eq!(setting.title, "Max rows per query result");
+        assert!(
+            search("sql result rows limit", 10)
+                .iter()
+                .any(|found| found.id == "sql_result_rows"),
+            "the setting is found by its words"
+        );
+        assert_eq!(
+            super::number(&settings, "sql_result_rows"),
+            Some(workspace::DEFAULT_SQL_RESULT_ROWS as f32)
+        );
+        assert_eq!(
+            super::number_label(&settings, "sql_result_rows").as_deref(),
+            Some("500 rows")
+        );
+
+        assert!(super::adjust_number(&mut settings, "sql_result_rows", 100.));
+        assert_eq!(settings.sql_result_rows, 600);
+        assert_eq!(
+            super::number_label(&settings, "sql_result_rows").as_deref(),
+            Some("600 rows")
+        );
+        assert!(super::adjust_number(
+            &mut settings,
+            "sql_result_rows",
+            -1_000_000.
+        ));
+        assert_eq!(settings.sql_result_rows, 1, "the number stays above zero");
+        assert!(super::adjust_number(
+            &mut settings,
+            "sql_result_rows",
+            2_000_000.
+        ));
+        assert_eq!(
+            settings.sql_result_rows,
+            workspace::MAX_SQL_RESULT_ROWS,
+            "the number stays in its upper limit"
         );
     }
 }

@@ -42,7 +42,7 @@
 </p>
 
 > [!NOTE]
-> **Arro Data `0.2.0`** brings full DataGrip-style ergonomics on native Rust + GPUI: visual ER diagrams, schema & result diffing, CSV/TSV/JSON data import & test data generation, column profiling, `Ctrl+Enter` statement scope chooser, saved queries library, and Read-Only production safety. Bug reports and feedback are welcome.
+> **Arro Data `0.3.0`** brings schema object wizards (`New Table…`, `New View…`, `New Sequence…`, `New Function…`/`New Procedure…`, `New Trigger…`, `New Index…`, `Rename Index…`/`Drop Index…`), foreign-key navigation (`Go to Referenced Row`, `Find Referencing Rows`, `Generate JOIN Query`) and `Go to Object` at the caret, `Go to Row…`, resizable and auto-fit columns, hideable result columns, multi-column sorting, HTML export/copy, console Local History, `Explain Analyze`, result charts, `Query History` entry management, source context actions with `F5`, and the `Keyboard Shortcuts` window. Bug reports and feedback are welcome.
 
 ## Why Arro Data
 
@@ -56,31 +56,34 @@
 
 - **Database Explorer & Safety**
   - Browse multiple connections and all accessible databases on a server with automatic background list refresh, or jump directly to any table, view, or column across all sources with **Go to Object** fuzzy search.
-  - Expand schemas, tables, views, columns, primary keys, foreign keys, and indexes without locking up on large schemas.
+  - Expand schemas, tables, views, columns, primary keys, foreign keys, and indexes without locking up on large schemas; rename or drop indexes from the tree.
+  - Source context menu actions **Connect**, **Disconnect**, **Refresh Schema**, **Copy Name**, and **Copy URL**, `F5` to refresh the schema, and a **Keyboard Shortcuts** window listing the keys of the Database tool, SQL console, and data grid.
   - Mark production sources with **Environment Color Tags** (`Red`, `Amber`, `Green`, `Blue`, `Purple`) and **Read-only Mode** — mutating statements (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `TRUNCATE`, `ALTER`) require explicit confirmation before running.
   - Portable **Export / Import Data Sources** JSON bundles (strictly excluding passwords) and secure credential storage via system keyring (plus `0600` local fallback vault on Linux environments without `secret-service`).
 
 - **SQL Consoles, Smart Completion & Database Routing**
-  - Schema-aware SQL completion for CTEs (`WITH`), foreign-key `JOIN ... ON` suggestions, `INSERT`/`UPDATE` columns, plus built-in dialect-aware **SQL Snippets**, live formatting (`Ctrl+Alt+L` with undo), parameterized prompts, and `Explain Plan` tree view.
+  - Schema-aware SQL completion for CTEs (`WITH`), foreign-key `JOIN ... ON` suggestions, `INSERT`/`UPDATE` columns, plus built-in dialect-aware **SQL Snippets**, live formatting (`Ctrl+Alt+L` with undo), parameterized prompts, **Explain Plan** tree view, and **Explain Analyze** with actual time, rows, and buffers for PostgreSQL/MySQL/MariaDB/H2.
+  - **Go to Object** on the identifier under the caret of a console or `.sql` file (opens table data or quick documentation of a column), and **Generate JOIN Query** built from the incoming and outgoing foreign keys of a table.
   - DataGrip-style **`Ctrl+Enter` Statement Chooser**: when a console has nested subqueries/CTEs or multiple statements, pick whether to execute the inner subquery, the statement at caret, or all statements in the script.
-  - Open, rename, duplicate, and switch between multiple consoles per source (`console`, `console 2`, …), plus a persistent **Saved Queries & Bookmarks** library with folders and instant search.
+  - Open, rename, duplicate, and switch between multiple consoles per source (`console`, `console 2`, …), **Local History…** snapshots of console text on every run with restore, plus a persistent **Saved Queries & Bookmarks** library with folders and instant search.
   - Explicit **Connection → Database → Schema** selectors right on consoles and project `.sql` files, routing queries, transactions (`Auto-commit` / manual `Commit` & `Rollback`), and data tabs to the chosen server database.
 
 - **Bottom Results Dock, Analytics & Result Diff**
-  - Full-width tabbed query results dock with **Result Limit** selector (`100`, `500`, `1 000`, `5 000`, `All rows`), `Load More` pagination, pinned result tabs, and **Transpose Result Table**.
-  - Client-side instant result filtering (`Ctrl+F`), **Column Statistics…** profiling (`Total`, `Non-null`, `Null %`, `Distinct`, `Min`/`Max`/`Sum`/`Avg`, and clickable top values), JSON-aware **Value Viewer**, **Compare Results…** row/cell diffing with Markdown export, and **Copy As** (`CSV`, `TSV`, `Markdown`, `SQL INSERT`, `JSON`).
+  - Full-width tabbed query results dock with **Result Limit** selector (`100`, `500`, `1 000`, `5 000`, `All rows`, defaulting to the **Max rows per query result** setting), `Load More` pagination, pinned result tabs, **Transpose Result Table**, and a **Chart** view for category/value columns.
+  - Client-side instant result filtering (`Ctrl+F`), **Column Statistics…** profiling (`Total`, `Non-null`, `Null %`, `Distinct`, `Min`/`Max`/`Sum`/`Avg`, and clickable top values), JSON-aware **Value Viewer**, **Compare Results…** row/cell diffing with Markdown export, **Copy As** (`CSV`, `TSV`, `Markdown`, `SQL INSERT`, `JSON`, `HTML`), and result column header actions to **Hide Column**, **Show All Columns**, or **Copy Column Name**.
 
 - **Data Editor & Generators**
-  - In-place cell editing with staged diffs, **Clone Row** (`Ctrl+D`), **Filter by Value**, `Submit` / `Revert`, server-side sorting and `WHERE` filtering, **Transpose** view, **Column Statistics…**, side **Value Editor**, and live selection aggregates (`Sum` / `Avg`).
-  - **Import Data from File…** (`CSV` / `TSV` / `JSON` auto-mapped to table columns in batches) and **Generate Test Data…** (`DataGeneratorDialog` with realistic per-column generators).
+  - In-place cell editing with staged diffs, **Clone Row** (`Ctrl+D`), **Filter by Value**, `Submit` / `Revert`, server-side sorting and `WHERE` filtering (multi-column sort with `Shift+click` on headers, **Clear Sort**), **Go to Row…** (`Ctrl+G`, can jump to a row on another page), **Go to Referenced Row**, **Find Referencing Rows**, **Transpose** view, **Column Statistics…**, side **Value Editor**, and live selection aggregates (`Sum` / `Avg`).
+  - Column header resize by dragging the right edge, double-click to auto-fit a column, hide/show data grid columns (**Hide Column** / **Show All Columns**), **Select in Database Tree**, **Import Data from File…** (`CSV` / `TSV` / `JSON` auto-mapped to table columns in batches), and **Generate Test Data…** (`DataGeneratorDialog` with realistic per-column generators).
 
 - **ER Diagrams, Schema Compare & Table Designer**
   - Visual interactive **ER Diagram** tab generated from foreign keys with zoom, pan, relation highlighting, and **Mermaid ER** export.
   - **Schema & Table Compare…** diffing tables, columns, indexes, and foreign keys between databases/schemas with generated **Migration SQL**.
-  - Modal designers with live SQL preview to **Create**, **Rename** (`Shift+F6`), and **Drop** (`Force` / `Cascade`) databases, schemas, and tables, **Modify Table…** (Columns, Keys, Foreign Keys, Indexes), **Quick Documentation** (`Ctrl+Q`), and **SQL Scripts**.
+  - Modal designers with live SQL preview to **Create**, **Rename** (`Shift+F6`), and **Drop** (`Force` / `Cascade`) databases, schemas, and tables, **Modify Table…** (Columns, Keys, Foreign Keys, Indexes), **New Table…**, **New View…**, **New Sequence…**, **New Function…** / **New Procedure…**, **New Trigger…**, **New Index…**, **Rename Index…** / **Drop Index…**, **Quick Documentation** (`Ctrl+Q`), and **SQL Scripts** (including **Generate JOIN Query**).
+  - **Rows per page** and **Max rows per query result** are separate settings under Settings → Database: table data pages use `database_page_rows`, while SQL console and script results use `sql_result_rows`.
 
 - **Persistent Query History**
-  - Searchable **Query History** modal (`Ctrl+Alt+H`) backed by disk storage with live query search, filters by source / starred / errors, full SQL preview, and one-click `Paste to Console` or `Open in New Console`.
+  - Searchable **Query History** modal (`Ctrl+Alt+H`) backed by disk storage with live query search, filters by source / starred / errors, full SQL preview, one-click `Paste to Console` or `Open in New Console`, and per-entry **Copy SQL** / **Delete Query**.
 
 - **Backup & Restore**
   - Integrated modal dialogs for `pg_dump`, `pg_restore`, `psql`, `mysqldump`, and `mysql` with auto-detection, live sanitized command preview (passwords passed strictly via environment variables), streaming logs, and cancellation.
@@ -89,15 +92,23 @@
 
 | Shortcut | Action |
 |---|---|
-| `Ctrl+Enter` | Execute statement, selection, or choose scope in SQL Console |
+| `Ctrl+Enter` | Execute statement, selection, or choose scope in SQL Console / submit changes in Data Editor |
 | `Ctrl+Alt+L` | Format SQL |
 | `Alt+Shift+E` | Explain Plan |
+| `Ctrl+F2` | Stop running statement or script |
+| `Ctrl+Shift+F10` | Open console for the selected source |
+| `F5` | Refresh schema in Database Explorer / refresh data in Data Editor |
+| `Ctrl+R` | Refresh data in Data Editor |
+| `Ctrl+G` | Go to Row… in Data Editor |
 | `Ctrl+Q` | Quick Documentation (structure & DDL) |
 | `Ctrl+Alt+H` | Open Query History |
 | `Ctrl+F` | Filter tables in Explorer / filter rows in Results |
 | `Ctrl+D` | Clone selected row in Data Editor |
+| `Alt+Insert` | New data source in Explorer / add row in Data Editor |
+| `Ctrl+Delete` | Delete selected row in Data Editor |
+| `Ctrl+Alt+N` | Set NULL in Data Editor |
 | `Shift+F6` | Rename database, schema, or table |
-| `Enter` / Double-click | Open table data |
+| `Enter` / Double-click | Open table data / edit cell |
 | `Escape` | Close active modal dialog or popup |
 
 ## Requirements

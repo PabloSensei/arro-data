@@ -8,7 +8,7 @@
 
 use database::{
     ColumnDraft, Dialect, ForeignKeyDraft, IndexDraft, ReferentialAction, SourceId, Table,
-    TableDraft, diff_table_ddl,
+    TableDraft, create_table_ddl, diff_table_ddl,
 };
 use ui_kit::metrics::*;
 use ui_kit::prelude::*;
@@ -104,6 +104,8 @@ pub(crate) struct ModifyTableDialog {
     return_focus: Option<FocusHandle>,
     source: SourceId,
     dialect: Dialect,
+    /// The dialog builds a table from nothing rather than changes an existing one.
+    creating: bool,
     original: Table,
     draft: TableDraft,
     tab: Tab,
@@ -140,16 +142,55 @@ impl ModifyTableDialog {
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
+        let draft = TableDraft::from_table(&table);
+        Self::open(source, table, draft, false, dialect, workspace, window, cx);
+    }
+
+    /// Opens the dialog over the window to build a table of `schema` from nothing.
+    pub(crate) fn show_new(
+        source: SourceId,
+        schema: String,
+        dialect: Dialect,
+        workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let draft = TableDraft {
+            schema: schema.clone(),
+            ..TableDraft::default()
+        };
+        let original = Table {
+            schema,
+            ..Table::default()
+        };
+        Self::open(
+            source, original, draft, true, dialect, workspace, window, cx,
+        );
+    }
+
+    /// Opens the dialog over the window for a draft, either of an existing table or of one
+    /// the user builds from nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn open(
+        source: SourceId,
+        original: Table,
+        draft: TableDraft,
+        creating: bool,
+        dialect: Dialect,
+        workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
         let weak = cx.weak_entity();
         let return_focus = window.focused(cx);
-        let draft = TableDraft::from_table(&table);
         let view = cx.new(|cx| Self {
             workspace: weak,
             focus: cx.focus_handle(),
             return_focus,
             source,
             dialect,
-            original: table,
+            creating,
+            original,
             selected_column: (!draft.columns.is_empty()).then_some(0),
             selected_foreign_key: (!draft.foreign_keys.is_empty()).then_some(0),
             selected_index: (!draft.indexes.is_empty()).then_some(0),
@@ -307,7 +348,12 @@ impl ModifyTableDialog {
     /// Builds the preview from the draft. A draft the statements cannot carry keeps the
     /// reason, and Execute stays disabled.
     fn refresh(&mut self) {
-        match diff_table_ddl(&self.original, &self.draft, self.dialect) {
+        let statements = if self.creating {
+            create_table_ddl(&self.draft, self.dialect)
+        } else {
+            diff_table_ddl(&self.original, &self.draft, self.dialect)
+        };
+        match statements {
             Ok(sql) => {
                 self.sql = sql;
                 self.error = None;
@@ -1184,7 +1230,7 @@ impl ModifyTableDialog {
         let execute = dialog_button(
             "modify-table-execute",
             "modify-table-execute".to_owned(),
-            "Execute",
+            if self.creating { "Create" } else { "Execute" },
             true,
             enabled,
             theme,
@@ -1272,7 +1318,11 @@ impl Render for ModifyTableDialog {
         dialog_window(
             DialogSpec {
                 key: "modify-table",
-                title: format!("Modify Table {}.{}", self.draft.schema, self.draft.name).into(),
+                title: if self.creating {
+                    format!("Create Table in {}", self.draft.schema).into()
+                } else {
+                    format!("Modify Table {}.{}", self.draft.schema, self.draft.name).into()
+                },
                 extra: None,
                 place,
                 min: (760., 560.),

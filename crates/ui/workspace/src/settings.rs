@@ -58,6 +58,12 @@ pub const COMPLETION_DELAY_STEP_MS: u32 = 100;
 pub const DEFAULT_DATABASE_PAGE_ROWS: u32 = 500;
 /// The most rows one page of a data tab reads.
 pub const MAX_DATABASE_PAGE_ROWS: u32 = 10_000;
+/// The rows one statement of the SQL console reads when the user has not changed the setting.
+pub const DEFAULT_SQL_RESULT_ROWS: u32 = DEFAULT_DATABASE_PAGE_ROWS;
+/// The most rows one statement of the SQL console reads.
+pub const MAX_SQL_RESULT_ROWS: u32 = 1_000_000;
+/// One step of the rows per query result setting.
+pub const SQL_RESULT_ROWS_STEP: u32 = 100;
 /// The masks a new installation leaves out of the project tree and the file index.
 pub const DEFAULT_IGNORED_FILES: &[&str] = &[".git", "node_modules", "*.class"];
 
@@ -656,6 +662,8 @@ pub struct Settings {
     pub kubeconfig_path: String,
     /// How many rows one page of a data tab reads from the table.
     pub database_page_rows: u32,
+    /// How many rows one statement of the SQL console reads at a time.
+    pub sql_result_rows: u32,
     /// The case Reformat Code gives the keywords of SQL.
     pub sql_keyword_case: SqlKeywordCase,
     /// Run SQL Script stops at the first statement that fails.
@@ -805,6 +813,7 @@ impl Default for Settings {
             kubectl_path: String::new(),
             kubeconfig_path: String::new(),
             database_page_rows: DEFAULT_DATABASE_PAGE_ROWS,
+            sql_result_rows: DEFAULT_SQL_RESULT_ROWS,
             sql_keyword_case: SqlKeywordCase::Upper,
             sql_script_stop_on_error: true,
             project_always_select_opened_file: false,
@@ -951,6 +960,7 @@ impl Settings {
         self.tab_size = self.tab_size.clamp(1, MAX_INDENT_SIZE as u32);
         self.indent_size = self.indent_size.clamp(1, MAX_INDENT_SIZE as u32);
         self.right_margin = self.right_margin.clamp(MIN_RIGHT_MARGIN, MAX_RIGHT_MARGIN);
+        self.sql_result_rows = self.sql_result_rows.clamp(1, MAX_SQL_RESULT_ROWS);
         self.completion_delay_ms = self.completion_delay_ms.min(MAX_COMPLETION_DELAY_MS);
         self.ignored_files = self
             .ignored_files
@@ -1385,5 +1395,36 @@ mod tests {
         );
         std::fs::write(&file, r#"{"language_max_heap_megabytes": 0}"#).unwrap();
         assert_eq!(Settings::load(&file).language_max_heap(), None);
+    }
+
+    #[test]
+    fn the_sql_result_rows_setting_has_its_own_default_and_round_trips() {
+        let dir = test_support::scratch("settings-sql-result-rows");
+        let file = dir.join("settings.json");
+        std::fs::write(&file, r#"{"database_page_rows": 250}"#).unwrap();
+        let old = Settings::load(&file);
+        assert_eq!(old.database_page_rows, 250);
+        assert_eq!(old.sql_result_rows, super::DEFAULT_SQL_RESULT_ROWS);
+
+        let settings = Settings {
+            sql_result_rows: 1200,
+            ..Settings::default()
+        };
+        settings.save(&file).unwrap();
+        let stored = Settings::load(&file);
+        assert_eq!(stored.sql_result_rows, 1200);
+        assert_eq!(
+            stored.database_page_rows,
+            Settings::default().database_page_rows,
+            "the console limit and the page size stay separate"
+        );
+
+        std::fs::write(&file, r#"{"sql_result_rows": 0}"#).unwrap();
+        assert_eq!(Settings::load(&file).sql_result_rows, 1);
+        std::fs::write(&file, r#"{"sql_result_rows": 99999999}"#).unwrap();
+        assert_eq!(
+            Settings::load(&file).sql_result_rows,
+            super::MAX_SQL_RESULT_ROWS
+        );
     }
 }

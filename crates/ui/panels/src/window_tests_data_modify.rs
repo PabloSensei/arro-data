@@ -264,3 +264,29 @@ fn modify_table_from_the_tree_menu_opens_the_dialog_of_that_table(cx: &mut TestA
         "the dialog is for the table of the row"
     );
 }
+
+#[ui_kit::gpui::test]
+fn new_table_from_the_schema_menu_opens_an_empty_create_dialog(cx: &mut TestAppContext) {
+    let (window, _panel) = tree(cx, "database-new-table-menu");
+
+    right_click(cx, window, "database-schema-PUBLIC");
+    click_menu_path(cx, window, &["New Table…"]);
+    draw(cx, window);
+
+    assert!(
+        on_screen(cx, window, "modify-table"),
+        "New Table… opens the dialog of a new table"
+    );
+    let dialog = window
+        .read_with(cx, |workspace, _| workspace.overlay_view())
+        .ok()
+        .flatten()
+        .and_then(|view| view.downcast::<ModifyTableDialog>().ok())
+        .expect("the dialog is over the window");
+    let table = dialog.read_with(cx, |dialog, _| dialog.table_for_test().clone());
+    assert_eq!(table.schema, "PUBLIC");
+    assert!(
+        table.name.is_empty(),
+        "a table that is built from nothing starts without a name"
+    );
+}

@@ -389,6 +389,117 @@ pub fn drop_schema_statement(
     Ok(format!("DROP SCHEMA {};", quoted(name, dialect)))
 }
 
+/// The statement that creates a view over a query: `CREATE VIEW schema.name AS <query>`. The
+/// query must start with `SELECT`, `WITH` or `VALUES`, or open with a parenthesis that holds
+/// one of them.
+pub fn create_view_statement(
+    schema: &str,
+    name: &str,
+    definition: &str,
+    dialect: Dialect,
+) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("The name of the view is empty.".to_owned());
+    }
+    let definition = definition.trim().trim_end_matches(';').trim();
+    if definition.is_empty() {
+        return Err("The definition of the view is empty.".to_owned());
+    }
+    let keyword = definition
+        .trim_start_matches('(')
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_uppercase();
+    if !matches!(keyword.as_str(), "SELECT" | "WITH" | "VALUES") {
+        return Err(
+            "The definition of a view is a query that starts with SELECT, WITH or VALUES."
+                .to_owned(),
+        );
+    }
+    let schema = schema.trim();
+    let view = if schema.is_empty() {
+        quoted(name, dialect)
+    } else {
+        format!("{}.{}", quoted(schema, dialect), quoted(name, dialect))
+    };
+    Ok(format!("CREATE VIEW {view} AS\n{definition};"))
+}
+
+/// The statement that creates an index over the columns of a table:
+/// `CREATE [UNIQUE] INDEX name ON schema.table (col1, col2);`. Every column must be a column
+/// of the table; the statement quotes it as the table names it.
+pub fn create_index_statement(
+    table: &Table,
+    name: &str,
+    columns: &[String],
+    unique: bool,
+    dialect: Dialect,
+) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("The name of the index is empty.".to_owned());
+    }
+    let mut resolved: Vec<String> = Vec::new();
+    for column in columns {
+        let column = column.trim();
+        if column.is_empty() {
+            continue;
+        }
+        let known = table
+            .columns
+            .iter()
+            .find(|known| known.name.eq_ignore_ascii_case(column))
+            .ok_or_else(|| format!("The table {} has no column {column}.", table.name))?;
+        resolved.push(quoted(&known.name, dialect));
+    }
+    if resolved.is_empty() {
+        return Err("The index names no column.".to_owned());
+    }
+    let unique = if unique { "UNIQUE " } else { "" };
+    Ok(format!(
+        "CREATE {unique}INDEX {} ON {} ({});",
+        quoted(name, dialect),
+        qualified(table, dialect),
+        resolved.join(", ")
+    ))
+}
+
+/// The statement that creates a sequence: `CREATE SEQUENCE schema.name START WITH n
+/// INCREMENT BY m;`. MySQL and SQLite have no sequences; the statement says so.
+pub fn create_sequence_statement(
+    schema: &str,
+    name: &str,
+    start: Option<i64>,
+    increment: Option<i64>,
+    dialect: Dialect,
+) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("The name of the sequence is empty.".to_owned());
+    }
+    match dialect {
+        Dialect::MySql => return Err("MySQL has no sequences.".to_owned()),
+        Dialect::Sqlite => return Err("SQLite has no sequences.".to_owned()),
+        _ => {}
+    }
+    let increment = increment.unwrap_or(1);
+    if increment == 0 {
+        return Err("The increment of a sequence cannot be zero.".to_owned());
+    }
+    let start = start.unwrap_or(1);
+    let schema = schema.trim();
+    let sequence = if schema.is_empty() {
+        quoted(name, dialect)
+    } else {
+        format!("{}.{}", quoted(schema, dialect), quoted(name, dialect))
+    };
+    Ok(format!(
+        "CREATE SEQUENCE {sequence} START WITH {start} INCREMENT BY {increment};"
+    ))
+}
+
 /// The statement that renames a table or a view. MySQL and MariaDB rename it through
 /// `RENAME TABLE`, SQL Server through `sp_rename`, and the others through `ALTER TABLE`.
 pub fn rename_table_statement(
@@ -419,6 +530,86 @@ pub fn rename_table_statement(
             "ALTER TABLE {old} RENAME TO {};",
             quoted(new_name, dialect)
         )),
+    }
+}
+
+/// The statement that renames an index of a table. PostgreSQL, H2 and Oracle rename the
+/// index itself, MySQL and MariaDB rename it through its table, SQL Server through
+/// `sp_rename`, and SQLite has no statement for it.
+pub fn rename_index_statement(
+    schema: &str,
+    table: &str,
+    old_name: &str,
+    new_name: &str,
+    dialect: Dialect,
+) -> Result<String, String> {
+    let old = required(old_name, "index")?;
+    let new = required(new_name, "new index")?;
+    match dialect {
+        Dialect::PostgreSql | Dialect::H2 | Dialect::Oracle => Ok(format!(
+            "ALTER INDEX {} RENAME TO {};",
+            qualified_name(schema, old, dialect),
+            quoted(new, dialect)
+        )),
+        Dialect::MySql | Dialect::MariaDb => {
+            let table = required(table, "table")?;
+            Ok(format!(
+                "ALTER TABLE {} RENAME INDEX {} TO {};",
+                qualified_name(schema, table, dialect),
+                quoted(old, dialect),
+                quoted(new, dialect)
+            ))
+        }
+        Dialect::Sqlite => Err("SQLite does not support renaming an index with SQL.".to_owned()),
+        Dialect::SqlServer => {
+            let table = required(table, "table")?;
+            let schema = schema.trim();
+            let old = if schema.is_empty() {
+                format!("{table}.{old}")
+            } else {
+                format!("{schema}.{table}.{old}")
+            };
+            Ok(format!(
+                "EXEC sp_rename {}, {}, 'INDEX';",
+                literal(&old),
+                literal(new)
+            ))
+        }
+    }
+}
+
+/// The statement that drops an index of a table. MySQL, MariaDB and SQL Server name the
+/// table the index belongs to; the others drop the index by its qualified name.
+pub fn drop_index_statement(
+    schema: &str,
+    table: &str,
+    name: &str,
+    dialect: Dialect,
+) -> Result<String, String> {
+    let name = required(name, "index")?;
+    match dialect {
+        Dialect::MySql | Dialect::MariaDb | Dialect::SqlServer => {
+            let table = required(table, "table")?;
+            Ok(format!(
+                "DROP INDEX {} ON {};",
+                quoted(name, dialect),
+                qualified_name(schema, table, dialect)
+            ))
+        }
+        _ => Ok(format!(
+            "DROP INDEX {};",
+            qualified_name(schema, name, dialect)
+        )),
+    }
+}
+
+/// The name of an object with its schema, when the schema is known.
+fn qualified_name(schema: &str, name: &str, dialect: Dialect) -> String {
+    let schema = schema.trim();
+    if schema.is_empty() {
+        quoted(name, dialect)
+    } else {
+        format!("{}.{}", quoted(schema, dialect), quoted(name, dialect))
     }
 }
 
@@ -1004,6 +1195,187 @@ mod tests {
     }
 
     #[test]
+    fn an_index_is_renamed_per_product() {
+        assert_eq!(
+            rename_index_statement(
+                "PUBLIC",
+                "OWNERS",
+                "IX_OWNERS_NAME",
+                "IX_OWNERS_FULL_NAME",
+                Dialect::PostgreSql,
+            )
+            .as_deref(),
+            Ok("ALTER INDEX \"PUBLIC\".\"IX_OWNERS_NAME\" RENAME TO \"IX_OWNERS_FULL_NAME\";")
+        );
+        for dialect in [Dialect::H2, Dialect::Oracle] {
+            assert_eq!(
+                rename_index_statement(
+                    "PUBLIC",
+                    "OWNERS",
+                    "IX_OWNERS_NAME",
+                    "IX_OWNERS_FULL_NAME",
+                    dialect,
+                )
+                .as_deref(),
+                Ok("ALTER INDEX \"PUBLIC\".\"IX_OWNERS_NAME\" RENAME TO \
+                     \"IX_OWNERS_FULL_NAME\";"),
+                "{dialect:?}"
+            );
+        }
+        for dialect in [Dialect::MySql, Dialect::MariaDb] {
+            assert_eq!(
+                rename_index_statement(
+                    "PUBLIC",
+                    "OWNERS",
+                    "IX_OWNERS_NAME",
+                    "IX_OWNERS_FULL_NAME",
+                    dialect,
+                )
+                .as_deref(),
+                Ok(
+                    "ALTER TABLE `PUBLIC`.`OWNERS` RENAME INDEX `IX_OWNERS_NAME` TO \
+                     `IX_OWNERS_FULL_NAME`;"
+                ),
+                "{dialect:?}"
+            );
+        }
+        assert_eq!(
+            rename_index_statement(
+                "PUBLIC",
+                "OWNERS",
+                "IX_OWNERS_NAME",
+                "IX_OWNERS_FULL_NAME",
+                Dialect::SqlServer,
+            )
+            .as_deref(),
+            Ok("EXEC sp_rename 'PUBLIC.OWNERS.IX_OWNERS_NAME', 'IX_OWNERS_FULL_NAME', 'INDEX';")
+        );
+        let error = rename_index_statement(
+            "PUBLIC",
+            "OWNERS",
+            "IX_OWNERS_NAME",
+            "IX_OWNERS_FULL_NAME",
+            Dialect::Sqlite,
+        )
+        .unwrap_err();
+        assert!(error.contains("SQLite"), "{error}");
+        assert!(error.contains("renaming an index"), "{error}");
+    }
+
+    #[test]
+    fn an_index_without_schema_omits_the_prefix_and_names_the_table_where_needed() {
+        assert_eq!(
+            rename_index_statement("", "", "IX_NAME", "IX_NEW", Dialect::PostgreSql).as_deref(),
+            Ok("ALTER INDEX \"IX_NAME\" RENAME TO \"IX_NEW\";")
+        );
+        assert_eq!(
+            rename_index_statement("", "OWNERS", "IX_NAME", "IX_NEW", Dialect::MySql).as_deref(),
+            Ok("ALTER TABLE `OWNERS` RENAME INDEX `IX_NAME` TO `IX_NEW`;")
+        );
+        assert_eq!(
+            rename_index_statement("", "OWNERS", "IX_NAME", "IX_NEW", Dialect::SqlServer)
+                .as_deref(),
+            Ok("EXEC sp_rename 'OWNERS.IX_NAME', 'IX_NEW', 'INDEX';")
+        );
+        assert!(
+            rename_index_statement("", "", "IX", "IX2", Dialect::MySql)
+                .unwrap_err()
+                .contains("table")
+        );
+        assert!(
+            rename_index_statement("", "", "IX", "IX2", Dialect::SqlServer)
+                .unwrap_err()
+                .contains("table")
+        );
+        assert!(
+            rename_index_statement("PUBLIC", "OWNERS", " ", "IX2", Dialect::PostgreSql)
+                .unwrap_err()
+                .contains("empty")
+        );
+        assert!(
+            rename_index_statement("PUBLIC", "OWNERS", "IX", " ", Dialect::PostgreSql)
+                .unwrap_err()
+                .contains("empty")
+        );
+    }
+
+    #[test]
+    fn an_index_is_dropped_per_product() {
+        for dialect in [
+            Dialect::PostgreSql,
+            Dialect::H2,
+            Dialect::Oracle,
+            Dialect::Sqlite,
+        ] {
+            assert_eq!(
+                drop_index_statement("PUBLIC", "OWNERS", "IX_OWNERS_NAME", dialect).as_deref(),
+                Ok("DROP INDEX \"PUBLIC\".\"IX_OWNERS_NAME\";"),
+                "{dialect:?}"
+            );
+        }
+        assert_eq!(
+            drop_index_statement("", "OWNERS", "IX_OWNERS_NAME", Dialect::PostgreSql).as_deref(),
+            Ok("DROP INDEX \"IX_OWNERS_NAME\";")
+        );
+        for dialect in [Dialect::MySql, Dialect::MariaDb] {
+            assert_eq!(
+                drop_index_statement("PUBLIC", "OWNERS", "IX_OWNERS_NAME", dialect).as_deref(),
+                Ok("DROP INDEX `IX_OWNERS_NAME` ON `PUBLIC`.`OWNERS`;"),
+                "{dialect:?}"
+            );
+        }
+        assert_eq!(
+            drop_index_statement("PUBLIC", "OWNERS", "IX_OWNERS_NAME", Dialect::SqlServer)
+                .as_deref(),
+            Ok("DROP INDEX [IX_OWNERS_NAME] ON [PUBLIC].[OWNERS];")
+        );
+        assert_eq!(
+            drop_index_statement("", "OWNERS", "IX_OWNERS_NAME", Dialect::SqlServer).as_deref(),
+            Ok("DROP INDEX [IX_OWNERS_NAME] ON [OWNERS];")
+        );
+        assert_eq!(
+            drop_index_statement("", "OWNERS", "IX_OWNERS_NAME", Dialect::MySql).as_deref(),
+            Ok("DROP INDEX `IX_OWNERS_NAME` ON `OWNERS`;")
+        );
+        assert_eq!(
+            drop_index_statement("", "OWNERS", "IX_OWNERS_NAME", Dialect::Sqlite).as_deref(),
+            Ok("DROP INDEX \"IX_OWNERS_NAME\";")
+        );
+        assert!(
+            drop_index_statement("", "", "IX", Dialect::MySql)
+                .unwrap_err()
+                .contains("table")
+        );
+        assert!(
+            drop_index_statement("", "", "IX", Dialect::SqlServer)
+                .unwrap_err()
+                .contains("table")
+        );
+        assert!(
+            drop_index_statement("PUBLIC", "OWNERS", "  ", Dialect::PostgreSql)
+                .unwrap_err()
+                .contains("empty")
+        );
+    }
+
+    #[test]
+    fn an_index_name_with_quotes_is_escaped() {
+        assert_eq!(
+            rename_index_statement("PUBLIC", "OWNERS", "IX\"A", "IX\"B", Dialect::PostgreSql)
+                .as_deref(),
+            Ok("ALTER INDEX \"PUBLIC\".\"IX\"\"A\" RENAME TO \"IX\"\"B\";")
+        );
+        assert_eq!(
+            drop_index_statement("PUBLIC", "OWNERS", "IX`A", Dialect::MySql).as_deref(),
+            Ok("DROP INDEX `IX``A` ON `PUBLIC`.`OWNERS`;")
+        );
+        assert_eq!(
+            drop_index_statement("PUBLIC", "OWNERS", "IX]A", Dialect::SqlServer).as_deref(),
+            Ok("DROP INDEX [IX]]A] ON [PUBLIC].[OWNERS];")
+        );
+    }
+
+    #[test]
     fn a_sql_server_name_with_quotes_is_escaped_in_a_rename() {
         let table = Table {
             schema: "PUBLIC".into(),
@@ -1013,6 +1385,111 @@ mod tests {
         assert_eq!(
             rename_table_statement(&table, "N'W", Dialect::SqlServer).as_deref(),
             Ok("EXEC sp_rename 'PUBLIC.O''W', 'N''W';")
+        );
+    }
+
+    #[test]
+    fn a_view_is_created_over_a_query() {
+        assert_eq!(
+            create_view_statement(
+                "PUBLIC",
+                "ADULT_OWNERS",
+                "SELECT * FROM OWNERS WHERE AGE >= 18;",
+                Dialect::PostgreSql,
+            )
+            .as_deref(),
+            Ok("CREATE VIEW \"PUBLIC\".\"ADULT_OWNERS\" AS\nSELECT * FROM OWNERS WHERE AGE >= 18;")
+        );
+        assert_eq!(
+            create_view_statement(
+                "PUBLIC",
+                "V",
+                "WITH x AS (SELECT 1) SELECT * FROM x",
+                Dialect::MySql
+            )
+            .as_deref(),
+            Ok("CREATE VIEW `PUBLIC`.`V` AS\nWITH x AS (SELECT 1) SELECT * FROM x;")
+        );
+        assert!(
+            create_view_statement("PUBLIC", "", "SELECT 1", Dialect::H2)
+                .unwrap_err()
+                .contains("name")
+        );
+        assert!(
+            create_view_statement("PUBLIC", "V", "DELETE FROM OWNERS", Dialect::H2)
+                .unwrap_err()
+                .contains("SELECT")
+        );
+    }
+
+    #[test]
+    fn an_index_is_created_over_the_columns_of_the_table() {
+        let table = owners();
+        assert_eq!(
+            create_index_statement(
+                &table,
+                "IX_OWNERS_NAME",
+                &["name".into()],
+                false,
+                Dialect::PostgreSql,
+            )
+            .as_deref(),
+            Ok("CREATE INDEX \"IX_OWNERS_NAME\" ON \"PUBLIC\".\"OWNERS\" (\"NAME\");")
+        );
+        assert_eq!(
+            create_index_statement(
+                &table,
+                "UX_OWNERS_NAME_AGE",
+                &["NAME".into(), "AGE".into()],
+                true,
+                Dialect::MySql,
+            )
+            .as_deref(),
+            Ok("CREATE UNIQUE INDEX `UX_OWNERS_NAME_AGE` ON `PUBLIC`.`OWNERS` (`NAME`, `AGE`);")
+        );
+        assert!(
+            create_index_statement(&table, "IX", &["MISSING".into()], false, Dialect::H2)
+                .unwrap_err()
+                .contains("MISSING")
+        );
+        assert!(
+            create_index_statement(&table, "IX", &[], false, Dialect::H2)
+                .unwrap_err()
+                .contains("no column")
+        );
+        assert!(
+            create_index_statement(&table, " ", &["NAME".into()], false, Dialect::H2)
+                .unwrap_err()
+                .contains("name")
+        );
+    }
+
+    #[test]
+    fn a_sequence_is_created_with_its_start_and_increment() {
+        assert_eq!(
+            create_sequence_statement(
+                "PUBLIC",
+                "SEQ_OWNERS",
+                Some(100),
+                Some(10),
+                Dialect::PostgreSql
+            )
+            .as_deref(),
+            Ok("CREATE SEQUENCE \"PUBLIC\".\"SEQ_OWNERS\" START WITH 100 INCREMENT BY 10;")
+        );
+        assert_eq!(
+            create_sequence_statement("PUBLIC", "SEQ_OWNERS", None, None, Dialect::H2).as_deref(),
+            Ok("CREATE SEQUENCE \"PUBLIC\".\"SEQ_OWNERS\" START WITH 1 INCREMENT BY 1;")
+        );
+        assert!(
+            create_sequence_statement("PUBLIC", "S", None, None, Dialect::MySql)
+                .unwrap_err()
+                .contains("no sequences")
+        );
+        assert!(
+            create_sequence_statement("PUBLIC", "S", Some(1), Some(0), Dialect::PostgreSql)
+                .unwrap_err()
+                .contains("zero")
         );
     }
 }

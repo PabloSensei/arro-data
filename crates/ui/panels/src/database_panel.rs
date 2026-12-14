@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ::base::Cancel;
 use database::{
     Column, Command, Dialect, DownloadProgress, Driver, DriverKind, Event, ExecutionScope,
-    ExplainNode, ExplainPlan, ExportFormat, Exporter, HistoryEntry, HistoryStore, Launch,
+    ExplainNode, ExplainPlan, ExportFormat, Exporter, HistoryEntry, HistoryStore, Index, Launch,
     MAX_RESULT_BYTES, MAX_RESULT_ROWS, ObjectEntry, ObjectKind, Param, PasswordStore,
     QuickDocTarget, ResultSet, Secret, Session, Source, SourceColor, SourceId, SourceSafety,
     SourceSafetyStore, SourceStore, Suggestion, Support, Table, TableKind, TableRef, Value,
@@ -38,8 +38,10 @@ use ui_kit::*;
 use workspace::{DATABASE_RESULTS_TOOL, DATABASE_TOOL, Settings, Stop, TabTitles, Workspace};
 
 use crate::database_bookmarks::{BookmarkAction, OnBookmark, SavedQueriesModal};
+use crate::database_chart::ChartModal;
 use crate::database_chooser::{ChooseScope, StatementChooserModal};
 use crate::database_compare::{CompareSide, ConsoleOpen, SchemaCompareDialog};
+use crate::database_console_history::{ConsoleHistoryModal, OnConsoleRestore};
 use crate::database_console_manage::{OnConsoleRename, RenameConsoleModal};
 use crate::database_data::DatabaseDataView;
 use crate::database_diagram::DatabaseDiagramView;
@@ -47,15 +49,23 @@ use crate::database_generator::{DataGeneratorDialog, GeneratorAction};
 use crate::database_go_to::{GoToObjectModal, OpenObject};
 use crate::database_history::{HistoryAction, HistoryPick, QueryHistoryDialog};
 use crate::database_import::{ImportAction, ImportDataDialog};
+use crate::database_index::CreateIndexModal;
+use crate::database_index_manage::{DropIndexModal, RenameIndexModal};
 use crate::database_modify::ModifyTableDialog;
 use crate::database_password;
 use crate::database_quick_doc::QuickDocModal;
+use crate::database_referencing::{OnReferencingPick, ReferencingRowsModal};
 use crate::database_result_diff::ResultDiffModal;
+use crate::database_routine::CreateRoutineModal;
+use crate::database_sequence::CreateSequenceModal;
+use crate::database_shortcuts::ShortcutsModal;
 use crate::database_sources::{
     DataSourcesDialog, Opening, Snapshot, SourceChange, SourceEdit, probe_outcome,
 };
 use crate::database_stats::{ColumnStatsModal, StatsFilter};
 use crate::database_tree::{self, Fold};
+use crate::database_trigger::CreateTriggerModal;
+use crate::database_view::CreateViewModal;
 use crate::mcp_database::{DatabaseBridge, Job as DatabaseJob};
 
 actions!(
@@ -73,6 +83,7 @@ actions!(
         TreeDelete,
         TreeRename,
         TreeQuickDoc,
+        TreeRefresh,
         OpenQueryHistory,
     ]
 );
@@ -130,6 +141,7 @@ database_keys![
     ("delete", TreeDelete, Some("$Delete"), None),
     ("shift-f6", TreeRename, Some("RenameElement"), None),
     ("ctrl-q", TreeQuickDoc, None, Some("f1")),
+    ("f5", TreeRefresh, None, Some("f5")),
     ("ctrl-alt-h", OpenQueryHistory, None, Some("cmd-alt-h")),
 ];
 
@@ -148,6 +160,7 @@ enum TreeKey {
     Delete,
     Rename,
     QuickDoc,
+    Refresh,
 }
 
 /// The row that a key moving the cursor goes to from the row at `index`: the next or the
@@ -296,8 +309,9 @@ const DRIVER_TRIES: usize = 60;
 /// The width of a cell of the result grid.
 const CELL_WIDTH: f32 = 160.;
 /// The width of the tree.
-/// The narrowest tree: the names of the upper levels are at least this wide.
-const TREE_MIN: f32 = 240.;
+/// The narrowest tree: the buttons of its toolbar fit, and the names of the upper levels
+/// have this much room.
+const TREE_MIN: f32 = 256.;
 /// The narrowest console beside the tree.
 const RIGHT_MIN: f32 = 360.;
 /// The width of the divider between the tree and the console.
@@ -1033,6 +1047,8 @@ fn probe_with_helper(
 pub struct DatabasePanel {
     workspace: WeakEntity<Workspace>,
     state_dir: PathBuf,
+    /// The texts the consoles held on their runs, as Local History keeps them.
+    console_revisions: database::ConsoleHistory,
     focus: FocusHandle,
     /// The language side of the window: its drivers, the drivers of the project and the
     /// download of a driver.
@@ -1129,6 +1145,8 @@ pub struct DatabasePanel {
     result_limit_override: Option<Option<usize>>,
     /// The grid of the active result is turned: its columns are the rows of the grid.
     result_transpose: bool,
+    /// The columns of the active result that the grid does not draw, by their index.
+    hidden_result_columns: HashSet<usize>,
     sort: Option<(usize, bool)>,
     selected_cell: Option<(usize, usize)>,
     /// The sources whose console is in Manual, by source and database: a statement waits for
@@ -1309,6 +1327,7 @@ impl DatabasePanel {
                 result_filter_open: false,
                 result_limit_override: None,
                 result_transpose: false,
+                hidden_result_columns: HashSet::new(),
                 sort: None,
                 selected_cell: None,
                 manual: HashMap::new(),
@@ -1374,6 +1393,7 @@ impl DatabasePanel {
                 tool_queries: HashMap::new(),
                 pending_tool_job: None,
                 safety_store: SourceSafetyStore::load(&state_dir),
+                console_revisions: database::ConsoleHistory::load(&state_dir),
             };
             panel.load_sources(cx);
             panel.load_migrations(cx);
@@ -2529,10 +2549,28 @@ impl DatabasePanel {
         self.selected.clone()
     }
 
+    /// Whether the source has an open helper session, for the window tests.
+    #[cfg(test)]
+    pub(crate) fn is_connected_for_test(&self, source: &SourceId) -> bool {
+        self.sessions.contains_key(source)
+    }
+
     /// Selects a cell of the result, as a click on it does, for the window tests.
     #[cfg(test)]
     pub(crate) fn select_cell_for_test(&mut self, row: usize, column: usize) {
         self.selected_cell = Some((row, column));
+    }
+
+    /// The columns of the active result the grid draws, for the window tests.
+    #[cfg(test)]
+    pub(crate) fn visible_result_columns_for_test(&self) -> Vec<usize> {
+        self.visible_result_columns()
+    }
+
+    /// The cell of the result that is selected, for the window tests.
+    #[cfg(test)]
+    pub(crate) fn selected_cell_for_test(&self) -> Option<(usize, usize)> {
+        self.selected_cell
     }
 
     /// The tables a source has read, as the tree lists them, without a connection: the tree
@@ -2613,6 +2651,12 @@ impl DatabasePanel {
             }
         }
         groups
+    }
+
+    /// The row the tree cursor stands on, for the window tests.
+    #[cfg(test)]
+    pub(crate) fn tree_cursor_for_test(&self) -> Option<Vec<String>> {
+        self.tree_cursor.clone()
     }
 
     /// The tables a scripted connection answers a reading of its schema with, for the window
@@ -3186,6 +3230,7 @@ impl DatabasePanel {
                         self.active_result = Some(tab.id);
                         self.selected_cell = None;
                     }
+                    self.hidden_result_columns.clear();
                     cx.notify();
                 }
             }
@@ -3836,6 +3881,22 @@ impl DatabasePanel {
             }
         })
         .detach();
+    }
+
+    /// Reads the schema of a source again, or connects it first when it is not connected.
+    /// The toolbar, the menu of a source and F5 share it.
+    fn refresh_source_schema(&mut self, source: Option<SourceId>, cx: &mut Context<Self>) {
+        self.refresh_catalog();
+        if let Some(source) = source {
+            if self.sessions.contains_key(&source) {
+                // A connected source is read again, and its answer carries the
+                // databases of the server as well as its schema.
+                self.request_schema(source, cx);
+            } else {
+                self.connect_then(source, AfterConnect::Schema, cx);
+            }
+        }
+        cx.notify();
     }
 
     fn request_schema(&mut self, source: SourceId, cx: &mut Context<Self>) {
@@ -4739,6 +4800,7 @@ impl DatabasePanel {
         self.tabs_by_query
             .retain(|_, tab| kept.iter().any(|known| known.id == *tab));
         self.active_result = self.results.last().map(|tab| tab.id);
+        self.hidden_result_columns.clear();
         self.queue.clear();
         self.script_stop = stop_on_error;
         self.script_halt = false;
@@ -4874,6 +4936,7 @@ impl DatabasePanel {
         self.results.push(tab);
         self.active_result = Some(tab_id);
         self.selected_cell = None;
+        self.hidden_result_columns.clear();
         self.sort = None;
         self.errors.remove(&source);
         if !explain {
@@ -5142,15 +5205,29 @@ impl DatabasePanel {
 
     /// Explains the statement of a console: its plan opens as a tab of the console.
     pub(crate) fn explain(&mut self, source: SourceId, statement: String, cx: &mut Context<Self>) {
-        self.explain_in(source, None, statement, cx);
+        self.explain_in(source, None, statement, false, cx);
     }
 
-    /// Explains the statement of a console against a database of the source.
+    /// Runs the statement of a console and opens its plan with the real time, rows and
+    /// buffers of every step, as `Explain Analyze` does in DataGrip.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn explain_analyze(
+        &mut self,
+        source: SourceId,
+        statement: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.explain_in(source, None, statement, true, cx);
+    }
+
+    /// Explains the statement of a console against a database of the source; `analyze` runs
+    /// the statement and reads what every step really did.
     pub(crate) fn explain_in(
         &mut self,
         source: SourceId,
         database: Option<String>,
         statement: String,
+        analyze: bool,
         cx: &mut Context<Self>,
     ) {
         let Some(sql) = database::split_statements(&statement).into_iter().next() else {
@@ -5165,7 +5242,12 @@ impl DatabasePanel {
             return;
         }
         let params = self.remembered_params(&source, &sql);
-        let query = database::explain_statement(self.dialect_of(&source), &sql);
+        let dialect = self.dialect_of(&source);
+        let query = if analyze {
+            database::explain_analyze_statement(dialect, &sql)
+        } else {
+            database::explain_statement(dialect, &sql)
+        };
         self.start_statement(source, database, query, None, params, true, cx);
     }
 
@@ -5195,6 +5277,25 @@ impl DatabasePanel {
             crate::database_modals::ExportModal::show(panel, workspace, window, cx)
         });
         cx.notify();
+    }
+
+    /// Opens the Chart window of a result tab over the rows the tab holds. A result without
+    /// a number has no chart.
+    fn open_chart(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let Some(tab) = self.results.iter().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        let Some(result) = tab.result.as_ref() else {
+            return;
+        };
+        let columns = result.columns.clone();
+        let rows = result.rows.clone();
+        if database::numeric_columns(&columns, &rows).is_empty() {
+            return;
+        }
+        self.show_modal_later(cx, move |_panel, workspace, window, cx| {
+            ChartModal::show(columns, rows, workspace, window, cx)
+        });
     }
 
     /// Starts the export the form asked for: the statement runs again in full, and the
@@ -5430,6 +5531,15 @@ impl DatabasePanel {
         if let Some(view) = &view {
             view.update(cx, |view, cx| view.close_completion_list(cx));
         }
+        // The text the run is about to take joins the local history of the console, as
+        // DataGrip keeps the text of a console before Execute.
+        if let Some(text) = view
+            .as_ref()
+            .and_then(|view| view.read(cx).text())
+            .or_else(|| std::fs::read_to_string(&path).ok())
+        {
+            self.record_console_history(&path, &text);
+        }
         let database = self.console_database_of(&path);
         match sql_execution(&path, view.as_ref(), cx) {
             SqlExecution::Empty => {}
@@ -5439,14 +5549,14 @@ impl DatabasePanel {
             }
             // A window that is gone cannot ask: the statement under the caret runs, as it
             // did before the window asked.
-            SqlExecution::Choose(candidates) if self.window.is_none() => {
+            SqlExecution::Choose(candidates, _) if self.window.is_none() => {
                 let Some(first) = candidates.into_iter().next().map(|scope| scope.sql) else {
                     return;
                 };
                 let rows = self.effective_console_rows(cx);
                 self.run_sql_in(source, database, first, rows, cx);
             }
-            SqlExecution::Choose(candidates) => {
+            SqlExecution::Choose(candidates, text) => {
                 let panel = cx.entity();
                 let choose: ChooseScope = Arc::new(move |scope, _window, cx| {
                     panel.update(cx, |panel, cx| {
@@ -5455,7 +5565,7 @@ impl DatabasePanel {
                     });
                 });
                 self.show_modal_later(cx, move |_panel, workspace, window, cx| {
-                    StatementChooserModal::show(candidates, choose, workspace, window, cx);
+                    StatementChooserModal::show(candidates, text, choose, workspace, window, cx);
                 });
             }
         }
@@ -5476,8 +5586,8 @@ impl DatabasePanel {
     /// The rows a console statement reads at a time.
     fn console_rows(&self, cx: &App) -> usize {
         cx.try_global::<Settings>()
-            .map_or(workspace::DEFAULT_DATABASE_PAGE_ROWS, |settings| {
-                settings.database_page_rows
+            .map_or(workspace::DEFAULT_SQL_RESULT_ROWS, |settings| {
+                settings.sql_result_rows
             }) as usize
     }
 
@@ -5669,6 +5779,7 @@ impl DatabasePanel {
                 .insert(self.target_key(&source, database.as_deref()), id);
             self.active_result = Some(tab_id);
             self.selected_cell = None;
+            self.hidden_result_columns.clear();
             cx.notify();
         }
     }
@@ -5743,6 +5854,69 @@ impl DatabasePanel {
         self.open_data_in(source, None, table, window, cx);
     }
 
+    /// The tables of the schema of a source that hold a foreign key to a column of a table,
+    /// as `Find Referencing Rows` lists them.
+    pub(crate) fn referencing_tables_for(
+        &self,
+        source: &SourceId,
+        database: Option<&str>,
+        table: &str,
+        column: &str,
+    ) -> Vec<database::ReferencingTable> {
+        let from_database = database.and_then(|database| {
+            self.database_tables
+                .get(&(source.clone(), database.to_owned()))
+        });
+        let tables: Vec<Table> = from_database
+            .into_iter()
+            .chain(self.tables.get(source))
+            .flatten()
+            .cloned()
+            .collect();
+        database::referencing_tables(&tables, table, column)
+    }
+
+    /// Opens the Referencing Rows window for a cell that points at several tables, or the
+    /// only table that references it.
+    pub(crate) fn show_referencing_rows(
+        &mut self,
+        source: SourceId,
+        database: Option<String>,
+        candidates: Vec<database::ReferencingTable>,
+        value: Value,
+        cx: &mut Context<Self>,
+    ) {
+        let dialect = self.dialect_of(&source);
+        let conditions: Vec<String> = candidates
+            .iter()
+            .map(|candidate| where_condition(dialect, &candidate.column, &value))
+            .collect();
+        let choices = candidates.clone();
+        let panel = cx.entity().downgrade();
+        let on_pick: OnReferencingPick = Arc::new(move |index, window, cx| {
+            let Some(candidate) = choices.get(index).cloned() else {
+                return;
+            };
+            let Some(condition) = conditions.get(index).cloned() else {
+                return;
+            };
+            let _ = panel.update(cx, |panel, cx| {
+                panel.open_data_where(
+                    source.clone(),
+                    database.clone(),
+                    candidate.schema,
+                    candidate.table,
+                    condition,
+                    window,
+                    cx,
+                )
+            });
+        });
+        self.show_modal_later(cx, move |_panel, workspace, window, cx| {
+            ReferencingRowsModal::show(candidates, on_pick, workspace, window, cx)
+        });
+    }
+
     /// Opens the tab of a table of a database of the source; `None` is the database of the
     /// address.
     pub(crate) fn open_data_in(
@@ -5750,6 +5924,43 @@ impl DatabasePanel {
         source: SourceId,
         database: Option<String>,
         table: Table,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_data_tab(source, database, table, None, window, cx);
+    }
+
+    /// Opens the tab of the table a cell of another table points at, with the condition of
+    /// the foreign key in its filter field, as DataGrip does on `Go to Referenced Row`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_data_where(
+        &mut self,
+        source: SourceId,
+        database: Option<String>,
+        schema: String,
+        name: String,
+        condition: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let table = self
+            .table_named(&source, database.as_deref(), &schema, &name)
+            .unwrap_or_else(|| Table {
+                schema,
+                name,
+                ..Table::default()
+            });
+        self.open_data_tab(source, database, table, Some(condition), window, cx);
+    }
+
+    /// Opens the tab of a table, with a condition in its filter field when a link to a row
+    /// opened it.
+    fn open_data_tab(
+        &mut self,
+        source: SourceId,
+        database: Option<String>,
+        table: Table,
+        filter: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -5785,12 +5996,18 @@ impl DatabasePanel {
             .and_then(|view| view.downcast::<DatabaseDataView>().ok());
         let mut guard = None;
         let view = match existing {
-            Some(view) => view,
+            Some(view) => {
+                if let Some(condition) = filter {
+                    view.update(cx, |view, cx| view.apply_filter(condition, cx));
+                }
+                view
+            }
             None => {
                 let panel = cx.entity().downgrade();
                 let weak = self.workspace.clone();
                 let handle = window.window_handle().downcast::<Workspace>();
                 let tab_database = database.clone();
+                let tab_filter = filter;
                 let view = cx.new(|cx| {
                     DatabaseDataView::create(
                         weak,
@@ -5804,6 +6021,7 @@ impl DatabasePanel {
                         cx,
                     )
                     .with_database(tab_database)
+                    .with_filter(tab_filter)
                 });
                 guard = Some(view.downgrade());
                 let started = view.clone();
@@ -5925,6 +6143,204 @@ impl DatabasePanel {
             window,
             cx,
         );
+    }
+
+    /// Opens the table or view named at the caret of a SQL file, or the documentation of the
+    /// column it names. The names of the loaded tables of the source are searched without
+    /// regard to case: `schema.table` first, then `table.column` and a plain column name.
+    /// A name that matches nothing is reported as a warning.
+    pub(crate) fn open_object_at_caret(
+        &mut self,
+        source: SourceId,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (text, offset) = match self.console_view(path, cx) {
+            Some(view) => {
+                let (line, column) = view.read(cx).caret();
+                let Some(text) = view.read(cx).text() else {
+                    self.warn_go_to_object("The file is not read.", cx);
+                    return;
+                };
+                let offset = database::byte_offset_at(&text, line, column);
+                (text, offset)
+            }
+            None => match std::fs::read_to_string(path) {
+                Ok(text) => (text, 0),
+                Err(_) => {
+                    self.warn_go_to_object("The SQL file is not open.", cx);
+                    return;
+                }
+            },
+        };
+        let Some(identifier) = database::identifier_at(&text, offset) else {
+            self.warn_go_to_object("Place the caret on a table, view or column name.", cx);
+            return;
+        };
+        let current_database = self.console_database_of(path);
+        let target_database = self.database_target(&source, current_database.as_deref());
+        let current_schema = self.default_schema_in(&source, current_database.as_deref());
+        let mut scopes: Vec<(Option<String>, Vec<Table>)> = Vec::new();
+        let mut seen: Vec<Option<String>> = Vec::new();
+        if let Some(database) = &target_database {
+            scopes.push((
+                Some(database.clone()),
+                self.database_tables
+                    .get(&(source.clone(), database.clone()))
+                    .cloned()
+                    .unwrap_or_default(),
+            ));
+            seen.push(Some(database.clone()));
+        } else {
+            scopes.push((None, self.tables.get(&source).cloned().unwrap_or_default()));
+            seen.push(None);
+        }
+        for (group_source, database, tables) in database_tree::table_groups(&self.tree_input()) {
+            if group_source != source {
+                continue;
+            }
+            let normalized = self.database_target(&source, database.as_deref());
+            if seen.contains(&normalized) {
+                continue;
+            }
+            seen.push(normalized.clone());
+            scopes.push((normalized, tables));
+        }
+        for (_, tables) in &mut scopes {
+            tables.sort_by_cached_key(|table| {
+                (
+                    current_schema
+                        .as_ref()
+                        .is_some_and(|schema| !table.schema.eq_ignore_ascii_case(schema)),
+                    database::is_system_schema(&table.schema),
+                    table.schema.to_ascii_lowercase(),
+                    table.schema.clone(),
+                    table.kind == TableKind::View,
+                    table.name.to_ascii_lowercase(),
+                    table.name.clone(),
+                )
+            });
+        }
+        enum Target {
+            Table(Option<String>, Table),
+            Column(Option<String>, Table, usize),
+            Missing,
+        }
+        let find_table = |schema: Option<&str>, name: &str| -> Option<(Option<String>, Table)> {
+            for (database, tables) in &scopes {
+                for table in tables {
+                    let schema_matches =
+                        schema.is_none_or(|schema| table.schema.eq_ignore_ascii_case(schema));
+                    if schema_matches && table.name.eq_ignore_ascii_case(name) {
+                        return Some((database.clone(), table.clone()));
+                    }
+                }
+            }
+            None
+        };
+        let find_column = |schema: Option<&str>,
+                           table: Option<&str>,
+                           column: &str|
+         -> Option<(Option<String>, Table, usize)> {
+            for (database, tables) in &scopes {
+                for candidate in tables {
+                    if schema.is_some_and(|schema| !candidate.schema.eq_ignore_ascii_case(schema)) {
+                        continue;
+                    }
+                    if table.is_some_and(|table| !candidate.name.eq_ignore_ascii_case(table)) {
+                        continue;
+                    }
+                    if let Some(index) = candidate
+                        .columns
+                        .iter()
+                        .position(|known| known.name.eq_ignore_ascii_case(column))
+                    {
+                        return Some((database.clone(), candidate.clone(), index));
+                    }
+                }
+            }
+            None
+        };
+        let parts: Vec<&str> = identifier.split('.').collect();
+        let target = match parts.as_slice() {
+            [name] => {
+                if let Some((database, table)) = find_table(None, name) {
+                    Target::Table(database, table)
+                } else if let Some((database, table, column_index)) = find_column(None, None, name)
+                {
+                    Target::Column(database, table, column_index)
+                } else {
+                    Target::Missing
+                }
+            }
+            [first, second] => {
+                if let Some((database, table)) = find_table(Some(first), second) {
+                    Target::Table(database, table)
+                } else if let Some((database, table, column_index)) =
+                    find_column(None, Some(first), second)
+                {
+                    Target::Column(database, table, column_index)
+                } else {
+                    Target::Missing
+                }
+            }
+            _ => {
+                let len = parts.len();
+                let mut found = if let Some((database, table, column_index)) =
+                    find_column(Some(parts[len - 3]), Some(parts[len - 2]), parts[len - 1])
+                {
+                    Target::Column(database, table, column_index)
+                } else if let Some((database, table)) =
+                    find_table(Some(parts[len - 2]), parts[len - 1])
+                {
+                    Target::Table(database, table)
+                } else {
+                    Target::Missing
+                };
+                if matches!(found, Target::Missing)
+                    && let Some((database, table)) = find_table(None, parts[len - 1])
+                {
+                    found = Target::Table(database, table);
+                }
+                found
+            }
+        };
+        match target {
+            Target::Table(database, table) => {
+                self.open_data_in(source, database, table, window, cx);
+            }
+            Target::Column(database, table, column_index) => {
+                let source_name = self.source_title(&source);
+                let dialect = self.dialect_of(&source);
+                self.show_quick_doc(
+                    QuickDocTarget::Column {
+                        source_name,
+                        database,
+                        table,
+                        column_index,
+                        dialect,
+                    },
+                    window,
+                    cx,
+                );
+            }
+            Target::Missing => self.warn_go_to_object(
+                &format!("No loaded table, view or column matches \"{identifier}\"."),
+                cx,
+            ),
+        }
+    }
+
+    /// Reports why Go to Object opened nothing, in the balloon of the workspace.
+    fn warn_go_to_object(&mut self, text: &str, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let text = text.to_owned();
+        workspace.update(cx, |workspace, cx| {
+            workspace.notify_warning("Go to Object", text, cx);
+        });
     }
 
     /// Opens the branches of the tree that hold an object entry and puts the cursor on it,
@@ -6051,6 +6467,15 @@ impl DatabasePanel {
         let properties_source = source.id.clone();
         let duplicate = panel.clone();
         let duplicate_source = source.id.clone();
+        let connect = panel.clone();
+        let connect_source = source.id.clone();
+        let disconnect = panel.clone();
+        let disconnect_source = source.id.clone();
+        let refresh = panel.clone();
+        let refresh_source = source.id.clone();
+        let copy_name = source.name.clone();
+        let copy_url = source.url.clone();
+        let connected = self.sessions.contains_key(&source.id);
         let import_export = self.workspace.clone();
         let dump_workspace = import_export.clone();
         let restore_workspace = import_export;
@@ -6074,6 +6499,34 @@ impl DatabasePanel {
             MenuEntry::separator(),
         ]);
         entries.extend(console_entries);
+        entries.push(MenuEntry::separator());
+        if connected {
+            entries.push(MenuEntry::new("Disconnect", move |_, cx| {
+                disconnect.update(cx, |panel, cx| {
+                    panel.disconnect_source(disconnect_source.clone(), cx)
+                });
+            }));
+        } else {
+            entries.push(MenuEntry::new("Connect", move |_, cx| {
+                connect.update(cx, |panel, cx| {
+                    panel.connect_then(connect_source.clone(), AfterConnect::Schema, cx)
+                });
+            }));
+        }
+        entries.extend([
+            MenuEntry::new("Refresh Schema", move |_, cx| {
+                refresh.update(cx, |panel, cx| {
+                    panel.refresh_source_schema(Some(refresh_source.clone()), cx)
+                });
+            }),
+            MenuEntry::new("Copy Name", move |_, cx| {
+                cx.write_to_clipboard(ui_kit::ClipboardItem::new_string(copy_name.clone()));
+            }),
+            MenuEntry::new("Copy URL", move |_, cx| {
+                cx.write_to_clipboard(ui_kit::ClipboardItem::new_string(copy_url.clone()));
+            }),
+            MenuEntry::separator(),
+        ]);
         entries.extend([
             MenuEntry::new("Remove", move |_, cx| {
                 remove.update(cx, |panel, cx| {
@@ -6191,7 +6644,12 @@ impl DatabasePanel {
         let source_of_data = source.clone();
         let database_of_data = database.clone();
         let table_of_data = table.clone();
-        let scripts = sql_scripts_menu(panel.clone(), source.clone(), table.clone());
+        let scripts = sql_scripts_menu(
+            panel.clone(),
+            source.clone(),
+            database.clone(),
+            table.clone(),
+        );
         let mut entries = vec![
             MenuEntry::new("Open Data", move |window, cx| {
                 data.update(cx, |panel, cx| {
@@ -6297,6 +6755,49 @@ impl DatabasePanel {
                     });
                 }
             }));
+            let new_index = panel.clone();
+            let index_source = source.clone();
+            let index_table = table.clone();
+            let index_dialect = self.dialect_of(&source);
+            entries.push(MenuEntry::new("New Index…", move |_window, cx| {
+                new_index.update(cx, |panel, cx| {
+                    let source = index_source.clone();
+                    let table = index_table.clone();
+                    panel.show_modal_later(cx, move |_panel, workspace, window, cx| {
+                        CreateIndexModal::show(
+                            source,
+                            table.clone(),
+                            index_dialect,
+                            workspace,
+                            window,
+                            cx,
+                        );
+                    });
+                });
+            }));
+            let new_trigger = panel.clone();
+            let trigger_source = source.clone();
+            let trigger_table = table.clone();
+            let trigger_dialect = self.dialect_of(&source);
+            entries.push(
+                MenuEntry::new("New Trigger…", move |_window, cx| {
+                    new_trigger.update(cx, |panel, cx| {
+                        let source = trigger_source.clone();
+                        let table = trigger_table.clone();
+                        panel.show_modal_later(cx, move |_panel, workspace, window, cx| {
+                            CreateTriggerModal::show(
+                                source,
+                                table.clone(),
+                                trigger_dialect,
+                                workspace,
+                                window,
+                                cx,
+                            );
+                        });
+                    });
+                })
+                .icon("general/add"),
+            );
         }
         entries.push(
             MenuEntry::new("Quick Documentation", move |window, cx| {
@@ -7407,6 +7908,13 @@ impl DatabasePanel {
         // The console the user is in: its file is renamed, copied or deleted, as DataGrip
         // keeps these actions at the end of the switcher.
         entries.push(MenuEntry::separator());
+        let history_panel = panel.clone();
+        let history_path = path.clone();
+        entries.push(MenuEntry::new("Local History…", move |_, cx| {
+            let _ = history_panel.update(cx, |panel, cx| {
+                panel.show_console_history(history_path.clone(), cx)
+            });
+        }));
         let rename_panel = panel.clone();
         let rename_source = source.clone();
         let rename_path = path.clone();
@@ -7700,6 +8208,37 @@ impl DatabasePanel {
     ) {
         let ddl = database::table_ddl(&table, self.dialect_of(&source));
         self.insert_in_console(&source, &ddl, window, cx);
+    }
+
+    /// Puts a SELECT that joins a table with the tables linked to it by foreign keys into
+    /// the console of its source. A table without links tells the workspace why.
+    fn generate_join_to_console(
+        &mut self,
+        source: SourceId,
+        database: Option<String>,
+        table: Table,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut tables = self.diagram_tables(&source, database.as_deref(), Some(&table.schema));
+        if !tables.iter().any(|known| {
+            known.schema.eq_ignore_ascii_case(&table.schema)
+                && known.name.eq_ignore_ascii_case(&table.name)
+        }) {
+            tables.push(table.clone());
+        }
+        match database::join_statement(&table, &tables, self.dialect_of(&source)) {
+            Ok(sql) => {
+                self.insert_statements_in_console(source, database, &sql, window, cx);
+            }
+            Err(error) => {
+                if let Some(workspace) = self.workspace.upgrade() {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.notify_error("Generate JOIN Query", error, cx);
+                    });
+                }
+            }
+        }
     }
 
     /// Copies the DDL of a table, as the menu row says.
@@ -9369,6 +9908,15 @@ impl DatabasePanel {
                     self.show_quick_doc(target, window, cx);
                 }
             }
+            TreeKey::Refresh => {
+                // The source of the row under the cursor, or else the selected source.
+                let source = current
+                    .and_then(|index| rows[index].action.source().cloned())
+                    .or_else(|| self.selected.clone());
+                if let Some(source) = source {
+                    self.refresh_source_schema(Some(source), cx);
+                }
+            }
         }
     }
 
@@ -9507,9 +10055,119 @@ impl DatabasePanel {
             }
             _ => {}
         }
+        if row.kind == database_tree::Kind::Index
+            && let Some((source, database, table, index)) = self.index_target_for_row(&rows, index)
+        {
+            self.index_menu(source, database, table, index, position, cx);
+            return;
+        }
         if let Some(target) = self.quick_doc_target_for_row(&rows, index) {
             self.quick_doc_menu(target, position, cx);
         }
+    }
+
+    /// The menu of an index row of the tree: its documentation, its rename and its drop.
+    fn index_menu(
+        &mut self,
+        source: SourceId,
+        database: Option<String>,
+        table: Table,
+        index: Index,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let panel = cx.entity();
+        let dialect = self.dialect_of(&source);
+        let source_name = self
+            .sources
+            .iter()
+            .find(|known| known.id == source)
+            .map_or_else(|| source.as_str().to_owned(), |known| known.name.clone());
+        let quick_target = QuickDocTarget::Index {
+            source_name,
+            database: database.clone(),
+            table: table.clone(),
+            index: index.clone(),
+            dialect,
+        };
+        let quick = panel.clone();
+        let quick_entry = MenuEntry::new("Quick Documentation", move |window, cx| {
+            quick.update(cx, |panel, cx| {
+                panel.show_quick_doc(quick_target.clone(), window, cx)
+            });
+        })
+        .shortcut("Ctrl+Q");
+        let rename = panel.clone();
+        let rename_source = source.clone();
+        let rename_database = database.clone();
+        let rename_table = table.clone();
+        let rename_index = index.clone();
+        let rename_entry = MenuEntry::new("Rename Index…", move |_window, cx| {
+            rename.update(cx, |panel, cx| {
+                let dialect = panel.dialect_of(&rename_source);
+                let source = rename_source.clone();
+                let database = rename_database.clone();
+                let table = rename_table.clone();
+                let index = rename_index.clone();
+                panel.show_modal_later(cx, move |_panel, workspace, window, cx| {
+                    RenameIndexModal::show(
+                        source, database, table, index, dialect, workspace, window, cx,
+                    );
+                });
+            });
+        });
+        let drop = panel;
+        let drop_source = source;
+        let drop_database = database;
+        let drop_table = table;
+        let drop_index = index;
+        let drop_entry = MenuEntry::new("Drop Index…", move |_window, cx| {
+            drop.update(cx, |panel, cx| {
+                let dialect = panel.dialect_of(&drop_source);
+                let source = drop_source.clone();
+                let database = drop_database.clone();
+                let table = drop_table.clone();
+                let index = drop_index.clone();
+                panel.show_modal_later(cx, move |_panel, workspace, window, cx| {
+                    DropIndexModal::show(
+                        source, database, table, index, dialect, workspace, window, cx,
+                    );
+                });
+            });
+        });
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        workspace.update(cx, |workspace, cx| {
+            workspace.show_menu(position, vec![quick_entry, rename_entry, drop_entry], cx)
+        });
+    }
+
+    /// The source, database, table and index of an index row of the tree.
+    fn index_target_for_row(
+        &self,
+        rows: &[database_tree::Entry],
+        index: usize,
+    ) -> Option<(SourceId, Option<String>, Table, Index)> {
+        let row = rows.get(index)?;
+        if row.kind != database_tree::Kind::Index {
+            return None;
+        }
+        let (source, database, table) =
+            (0..=index).rev().find_map(|at| match &rows[at].action {
+                database_tree::Action::Table {
+                    source,
+                    database,
+                    table,
+                } => Some((source.clone(), database.clone(), table.clone())),
+                _ => None,
+            })?;
+        let index = table
+            .indexes
+            .iter()
+            .find(|index| index.name == row.label)?
+            .clone();
+        Some((source, database, table, index))
     }
 
     /// The menu of a schema node: its rename and its drop, each with the statement the form
@@ -9529,6 +10187,21 @@ impl DatabasePanel {
         let rename = panel.clone();
         let rename_source = source.clone();
         let rename_schema = schema.clone();
+        let create = panel.clone();
+        let create_source = source.clone();
+        let create_schema = schema.clone();
+        let create_view = panel.clone();
+        let view_source = source.clone();
+        let view_schema = schema.clone();
+        let create_sequence = panel.clone();
+        let sequence_source = source.clone();
+        let sequence_schema = schema.clone();
+        let create_function = panel.clone();
+        let function_source = source.clone();
+        let function_schema = schema.clone();
+        let create_procedure = panel.clone();
+        let procedure_source = source.clone();
+        let procedure_schema = schema.clone();
         let drop = panel;
         let diagram = cx.entity();
         let diagram_source = source.clone();
@@ -9538,6 +10211,77 @@ impl DatabasePanel {
         let compare_source = source.clone();
         let compare_database = database;
         let entries = vec![
+            MenuEntry::new("New Table…", move |_window, cx| {
+                create.update(cx, |panel, cx| {
+                    let dialect = panel.dialect_of(&create_source);
+                    let source = create_source.clone();
+                    let schema = create_schema.clone();
+                    panel.show_modal_later(cx, move |_panel, workspace, window, cx| {
+                        ModifyTableDialog::show_new(source, schema, dialect, workspace, window, cx);
+                    });
+                });
+            })
+            .icon("general/add"),
+            MenuEntry::new("New View…", move |_window, cx| {
+                create_view.update(cx, |panel, cx| {
+                    let dialect = panel.dialect_of(&view_source);
+                    let source = view_source.clone();
+                    let schema = view_schema.clone();
+                    panel.show_modal_later(cx, move |_panel, workspace, window, cx| {
+                        CreateViewModal::show(source, schema, dialect, workspace, window, cx);
+                    });
+                });
+            })
+            .icon("general/add"),
+            MenuEntry::new("New Sequence…", move |_window, cx| {
+                create_sequence.update(cx, |panel, cx| {
+                    let dialect = panel.dialect_of(&sequence_source);
+                    let source = sequence_source.clone();
+                    let schema = sequence_schema.clone();
+                    panel.show_modal_later(cx, move |_panel, workspace, window, cx| {
+                        CreateSequenceModal::show(source, schema, dialect, workspace, window, cx);
+                    });
+                });
+            })
+            .icon("general/add"),
+            MenuEntry::new("New Function…", move |_window, cx| {
+                create_function.update(cx, |panel, cx| {
+                    let dialect = panel.dialect_of(&function_source);
+                    let source = function_source.clone();
+                    let schema = function_schema.clone();
+                    panel.show_modal_later(cx, move |_panel, workspace, window, cx| {
+                        CreateRoutineModal::show(
+                            source,
+                            schema,
+                            dialect,
+                            database::RoutineKind::Function,
+                            workspace,
+                            window,
+                            cx,
+                        );
+                    });
+                });
+            })
+            .icon("general/add"),
+            MenuEntry::new("New Procedure…", move |_window, cx| {
+                create_procedure.update(cx, |panel, cx| {
+                    let dialect = panel.dialect_of(&procedure_source);
+                    let source = procedure_source.clone();
+                    let schema = procedure_schema.clone();
+                    panel.show_modal_later(cx, move |_panel, workspace, window, cx| {
+                        CreateRoutineModal::show(
+                            source,
+                            schema,
+                            dialect,
+                            database::RoutineKind::Procedure,
+                            workspace,
+                            window,
+                            cx,
+                        );
+                    });
+                });
+            })
+            .icon("general/add"),
             MenuEntry::new("Rename Schema…", move |_, cx| {
                 rename.update(cx, |panel, cx| {
                     panel.open_manage(
@@ -9817,6 +10561,66 @@ impl DatabasePanel {
         )
     }
 
+    /// The columns of the active result the grid draws, in order. A turned grid draws every
+    /// column.
+    fn visible_result_columns(&self) -> Vec<usize> {
+        let Some(result) = self.active().and_then(|tab| tab.result.as_ref()) else {
+            return Vec::new();
+        };
+        if self.result_transpose {
+            return (0..result.columns.len()).collect();
+        }
+        (0..result.columns.len())
+            .filter(|column| !self.hidden_result_columns.contains(column))
+            .collect()
+    }
+
+    /// Hides a column of the active result. The last column that is drawn stays.
+    fn hide_result_column(&mut self, column: usize, cx: &mut Context<Self>) {
+        let Some(result) = self.active().and_then(|tab| tab.result.as_ref()) else {
+            return;
+        };
+        if column >= result.columns.len() || self.result_transpose {
+            return;
+        }
+        let visible = self.visible_result_columns();
+        if visible.len() <= 1 || !visible.contains(&column) {
+            return;
+        }
+        if self.hidden_result_columns.insert(column) {
+            self.after_result_columns_changed(cx);
+        }
+    }
+
+    /// Draws every column of the active result again.
+    fn show_all_result_columns(&mut self, cx: &mut Context<Self>) {
+        if !self.hidden_result_columns.is_empty() {
+            self.hidden_result_columns.clear();
+            cx.notify();
+        }
+    }
+
+    /// Keeps the selected cell on a column that is still drawn once a column is hidden.
+    fn after_result_columns_changed(&mut self, cx: &mut Context<Self>) {
+        let visible = self.visible_result_columns();
+        if visible.is_empty() {
+            self.hidden_result_columns.clear();
+            cx.notify();
+            return;
+        }
+        if let Some((row, column)) = self.selected_cell
+            && self.hidden_result_columns.contains(&column)
+        {
+            let column = visible
+                .iter()
+                .copied()
+                .find(|shown| *shown > column)
+                .unwrap_or(visible[0]);
+            self.selected_cell = Some((row, column));
+        }
+        cx.notify();
+    }
+
     /// The menu of a cell of the result: the DataGrip copies of the cell and of its row,
     /// its condition for a WHERE clause, and the whole value in a window of its own.
     fn result_cell_menu(
@@ -9878,8 +10682,9 @@ impl DatabasePanel {
             }),
         ];
         // The whole result, or the row of the cell, as the text of a file: the copies of
-        // DataGrip that put a CSV, a TSV, a Markdown table or INSERT statements on the
-        // clipboard. The rows stay the whole result, as the Export form writes them.
+        // DataGrip that put a CSV, a TSV, a Markdown table, INSERT statements or an HTML
+        // table on the clipboard. The rows stay the whole result, as the Export form
+        // writes them.
         let panel = cx.entity();
         let mut copies = Vec::new();
         for format in [
@@ -9887,6 +10692,7 @@ impl DatabasePanel {
             ExportFormat::Tsv,
             ExportFormat::Markdown,
             ExportFormat::SqlInsert,
+            ExportFormat::Html,
         ] {
             let copy_panel = panel.clone();
             copies.push(MenuEntry::new(
@@ -9912,22 +10718,55 @@ impl DatabasePanel {
         });
     }
 
-    /// The menu of the header of a column of the result: the statistics of the column over
-    /// the rows the console already has.
+    /// The menu of the header of a column of the result: the name of the column, its
+    /// statistics over the rows the console already has, and hiding or showing columns.
     fn result_header_menu(
         &mut self,
         column: usize,
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
-        let Some(entry) = self.result_stats_entry(column, cx) else {
+        let Some(name) = self
+            .active()
+            .and_then(|tab| tab.result.as_ref())
+            .and_then(|result| result.columns.get(column))
+            .map(|found| found.name.clone())
+        else {
             return;
         };
+        let view = cx.entity();
+        let mut entries = vec![MenuEntry::new("Copy Column Name", move |_, cx| {
+            cx.write_to_clipboard(ui_kit::ClipboardItem::new_string(name.clone()));
+        })];
+        if let Some(entry) = self.result_stats_entry(column, cx) {
+            entries.push(MenuEntry::separator());
+            entries.push(entry);
+        }
+        if !self.result_transpose {
+            let visible = self.visible_result_columns();
+            let can_hide = visible.len() > 1 && visible.contains(&column);
+            let has_hidden = !self.hidden_result_columns.is_empty();
+            if can_hide || has_hidden {
+                entries.push(MenuEntry::separator());
+                if can_hide {
+                    let hide = view.clone();
+                    entries.push(MenuEntry::new("Hide Column", move |_, cx| {
+                        hide.update(cx, |view, cx| view.hide_result_column(column, cx));
+                    }));
+                }
+                if has_hidden {
+                    let show_all = view.clone();
+                    entries.push(MenuEntry::new("Show All Columns", move |_, cx| {
+                        show_all.update(cx, |view, cx| view.show_all_result_columns(cx));
+                    }));
+                }
+            }
+        }
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
         workspace.update(cx, |workspace, cx| {
-            workspace.show_menu(position, vec![entry], cx)
+            workspace.show_menu(position, entries, cx)
         });
     }
 
@@ -10108,6 +10947,54 @@ impl DatabasePanel {
         database_tree::entries(&self.tree_input())
     }
 
+    /// Opens the tree up to `index_name`, the index of a table, and opens the menu of its
+    /// row as a right click does, for the window tests of the index menu.
+    #[cfg(test)]
+    pub(crate) fn open_index_menu_for_test(
+        &mut self,
+        source: SourceId,
+        schema: &str,
+        table: &str,
+        index_name: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.unfolded.insert(Fold::Source(source.clone()));
+        self.unfolded.insert(Fold::Schema {
+            source: source.clone(),
+            schema: schema.to_owned(),
+        });
+        self.unfolded.insert(Fold::Group {
+            source: source.clone(),
+            schema: schema.to_owned(),
+            group: "tables",
+        });
+        self.expanded
+            .insert((source.clone(), schema.to_owned(), table.to_owned()));
+        self.unfolded.insert(Fold::Part {
+            source,
+            schema: schema.to_owned(),
+            table: table.to_owned(),
+            part: "indexes",
+        });
+        let rows = database_tree::entries(&self.tree_input());
+        let Some(index) = rows
+            .iter()
+            .position(|row| row.kind == database_tree::Kind::Index && row.label == index_name)
+        else {
+            return false;
+        };
+        self.tree_menu_at(
+            index,
+            Point {
+                x: px(0.),
+                y: px(0.),
+            },
+            cx,
+        );
+        cx.notify();
+        true
+    }
+
     #[cfg(test)]
     pub(crate) fn tree_filter_open_for_test(&self) -> bool {
         self.tree_filter_open
@@ -10277,6 +11164,7 @@ impl DatabasePanel {
                     this.active_result = Some(id);
                     this.sort = None;
                     this.selected_cell = None;
+                    this.hidden_result_columns.clear();
                     cx.notify();
                 }));
             let pinned = tab.pinned;
@@ -10321,6 +11209,7 @@ impl DatabasePanel {
                         this.active_result = this.results.last().map(|tab| tab.id);
                         this.sort = None;
                         this.selected_cell = None;
+                        this.hidden_result_columns.clear();
                     }
                     cx.notify();
                 })),
@@ -10409,6 +11298,45 @@ impl DatabasePanel {
                     }))
                 }),
             );
+            let analyze_id = id.clone();
+            bar = bar.child(
+                icon_button(
+                    "database-console-explain-analyze",
+                    "run/profiler",
+                    "Explain Analyze",
+                    None,
+                    theme,
+                )
+                .debug_selector(|| "database-console-explain-analyze".to_owned())
+                .when(connected, |this| {
+                    this.on_click(cx.listener(move |this, _, _, cx| {
+                        this.explain_console_analyze(analyze_id.clone(), cx)
+                    }))
+                }),
+            );
+            let object_id = id.clone();
+            let object_path = self.console_path(&id);
+            let object_ready = object_path
+                .as_ref()
+                .is_some_and(|path| self.console_view(path, cx).is_some());
+            let open_object = icon_button(
+                "database-console-open-object",
+                "general/locate",
+                "Go to Object",
+                None,
+                theme,
+            )
+            .debug_selector(|| "database-console-open-object".to_owned());
+            bar = bar.child(if object_ready {
+                open_object.on_click(cx.listener(move |this, _, window, cx| {
+                    let Some(path) = this.console_path(&object_id) else {
+                        return;
+                    };
+                    this.open_object_at_caret(object_id.clone(), &path, window, cx);
+                }))
+            } else {
+                open_object.opacity(0.4)
+            });
 
             // The transaction group: Auto-commit or Manual, and the decision of a manual
             // transaction.
@@ -10674,6 +11602,18 @@ impl DatabasePanel {
     /// Explains the statement at the caret of the open console, as the toolbar button
     /// does.
     fn explain_console(&mut self, source: SourceId, cx: &mut Context<Self>) {
+        self.explain_console_in(source, false, cx);
+    }
+
+    /// Runs the statement at the caret of the open console and opens its analyzed plan, as
+    /// the Explain Analyze button of the toolbar asks.
+    fn explain_console_analyze(&mut self, source: SourceId, cx: &mut Context<Self>) {
+        self.explain_console_in(source, true, cx);
+    }
+
+    /// Explains the statement at the caret of the open console; `analyze` runs it and reads
+    /// the numbers of every step.
+    fn explain_console_in(&mut self, source: SourceId, analyze: bool, cx: &mut Context<Self>) {
         let Some(path) = self.console_path(&source) else {
             return;
         };
@@ -10699,7 +11639,7 @@ impl DatabasePanel {
         };
         if let Some(statement) = statement {
             let database = self.console_database_of(&path);
-            self.explain_in(source, database, statement, cx);
+            self.explain_in(source, database, statement, analyze, cx);
         }
     }
 
@@ -11091,6 +12031,9 @@ impl DatabasePanel {
                 .query_ids
                 .contains_key(&self.target_key(&tab.source, tab.database.as_deref()));
         let exportable = tab.can_export() && self.export.is_none();
+        let chartable = result.as_ref().is_some_and(|result| {
+            !database::numeric_columns(&result.columns, &result.rows).is_empty()
+        });
         // The filter of the result hides rows of the answer already loaded: it never sends a
         // statement, so the database sees no second read.
         let filter = self.result_filter.text.trim().to_lowercase();
@@ -11170,6 +12113,11 @@ impl DatabasePanel {
                 small_button("database-result-export", "Export", theme)
                     .debug_selector(|| "database-result-export".to_owned())
                     .on_click(cx.listener(move |this, _, _, cx| this.open_export(tab_id, cx)))
+            }))
+            .children(chartable.then(|| {
+                small_button("database-result-chart", "Chart", theme)
+                    .debug_selector(|| "database-result-chart".to_owned())
+                    .on_click(cx.listener(move |this, _, _, cx| this.open_chart(tab_id, cx)))
             }));
         if let Some(error) = error {
             return div()
@@ -11264,6 +12212,7 @@ impl DatabasePanel {
                 .into_any_element();
         }
         let selected = self.selected_cell;
+        let visible_columns = self.visible_result_columns();
         let visible: Vec<usize> = result
             .rows
             .iter()
@@ -11386,7 +12335,11 @@ impl DatabasePanel {
                 .flex_none()
                 .h(px(CONTROL_HEIGHT))
                 .bg(theme.tab_selected);
-            for (column, found) in result.columns.iter().enumerate() {
+            for column in &visible_columns {
+                let column = *column;
+                let Some(found) = result.columns.get(column) else {
+                    continue;
+                };
                 let arrow = match self.sort {
                     Some((sorted, true)) if sorted == column => " ▲",
                     Some((sorted, false)) if sorted == column => " ▼",
@@ -11414,7 +12367,7 @@ impl DatabasePanel {
                         ),
                 );
             }
-            let widths = result.columns.len() as f32 * CELL_WIDTH;
+            let widths = visible_columns.len() as f32 * CELL_WIDTH;
             let mut body = div()
                 .id("database-result-body")
                 .flex()
@@ -11428,7 +12381,11 @@ impl DatabasePanel {
                     .flex()
                     .flex_none()
                     .when(row_index % 2 == 1, |this| this.bg(theme.hover.opacity(0.3)));
-                for (column, value) in row.iter().enumerate() {
+                for column in &visible_columns {
+                    let column = *column;
+                    let Some(value) = row.get(column) else {
+                        continue;
+                    };
                     let is_selected = selected == Some((row_index, column));
                     let text = value_text(value);
                     line = line.child(
@@ -11685,17 +12642,7 @@ impl DatabasePanel {
             )
             .debug_selector(|| "database-refresh".to_owned())
             .on_click(cx.listener(|this, _, _, cx| {
-                this.refresh_catalog();
-                if let Some(source) = this.selected.clone() {
-                    if this.sessions.contains_key(&source) {
-                        // A connected source is read again, and its answer carries the
-                        // databases of the server as well as its schema.
-                        this.request_schema(source, cx);
-                    } else {
-                        this.connect_then(source, AfterConnect::Schema, cx);
-                    }
-                }
-                cx.notify();
+                this.refresh_source_schema(this.selected.clone(), cx);
             })),
         );
         // The connection of the selected source: a press connects it or disconnects it, and
@@ -11770,6 +12717,21 @@ impl DatabasePanel {
             )
             .debug_selector(|| "database-collapse-all".to_owned())
             .on_click(cx.listener(|this, _, _, cx| this.collapse_all(cx))),
+        );
+        bar = bar.child(
+            icon_button(
+                "database-shortcuts",
+                "status/info",
+                "Keyboard Shortcuts",
+                None,
+                theme,
+            )
+            .debug_selector(|| "database-shortcuts".to_owned())
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.show_modal_later(cx, |_panel, workspace, window, cx| {
+                    ShortcutsModal::show(workspace, window, cx)
+                })
+            })),
         );
         bar.into_any_element()
     }
@@ -12027,6 +12989,9 @@ impl Render for DatabasePanel {
             }))
             .on_action(cx.listener(|this, _: &TreeQuickDoc, window, cx| {
                 this.tree_key(TreeKey::QuickDoc, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &TreeRefresh, window, cx| {
+                this.tree_key(TreeKey::Refresh, window, cx)
             }))
             .on_action(cx.listener(|this, _: &OpenQueryHistory, window, cx| {
                 let source = this.selected.clone();
@@ -12465,11 +13430,79 @@ fn sql_file_bar(
                     .ok();
                 panel.update(cx, |panel, cx| {
                     let database = panel.console_database_of(&target);
-                    panel.explain_in(source.clone(), database, text, cx)
+                    panel.explain_in(source.clone(), database, text, false, cx)
                 });
             })
         }
         None => explain.opacity(0.4),
+    });
+    // Explain Analyze runs the statement of the caret and shows what every step of the plan
+    // really did, beside Explain Plan.
+    let analyze = icon_button(
+        "console-explain-analyze",
+        "run/profiler",
+        "Explain Analyze",
+        None,
+        &theme,
+    )
+    .debug_selector(|| "console-explain-analyze".to_owned());
+    bar = bar.child(match &source {
+        Some(source) => {
+            let panel = panel.clone();
+            let source = source.clone();
+            let target = target.clone();
+            analyze.on_click(move |_, window, cx: &mut App| {
+                let view = panel.read(cx).workspace.upgrade().and_then(|workspace| {
+                    workspace
+                        .read(cx)
+                        .view_of(&target)
+                        .and_then(|view| view.downcast::<EditorView>().ok())
+                });
+                let text = view.and_then(|view| {
+                    let selection = view.read(cx).selected_text();
+                    selection.or_else(|| {
+                        let caret = view.read(cx).caret().0;
+                        view.read(cx)
+                            .text()
+                            .and_then(|text| database::statement_at(&text, caret))
+                    })
+                });
+                let Some(text) = text else {
+                    return;
+                };
+                let workspace = panel.read(cx).workspace.clone();
+                let dock = panel.read(cx).results_dock().unwrap_or(DATABASE_TOOL);
+                workspace
+                    .update(cx, |workspace, cx| workspace.show_tool(dock, window, cx))
+                    .ok();
+                panel.update(cx, |panel, cx| {
+                    let database = panel.console_database_of(&target);
+                    panel.explain_in(source.clone(), database, text, true, cx)
+                });
+            })
+        }
+        None => analyze.opacity(0.4),
+    });
+    let open_object = icon_button(
+        "console-open-object",
+        "general/locate",
+        "Go to Object",
+        None,
+        &theme,
+    )
+    .debug_selector(|| "console-open-object".to_owned());
+    bar = bar.child(match &source {
+        Some(source) => {
+            let panel = panel.clone();
+            let source = source.clone();
+            let target = target.clone();
+            open_object.on_click(move |_, window, cx: &mut App| {
+                panel.update(cx, |panel, cx| {
+                    panel.open_object_at_caret(source.clone(), &target, window, cx)
+                });
+            })
+        }
+        None => open_object.opacity(0.4),
     });
     bar = bar.child(bar_separator(&theme));
     let mode = if manual { "Tx: Manual" } else { "Tx: Auto" };
@@ -12735,7 +13768,7 @@ const RESULT_LIMITS: [usize; 4] = [100, 500, 1000, 5000];
 /// parts the Choose Statement to Execute window asks about, or nothing.
 enum SqlExecution {
     Run(String),
-    Choose(Vec<ExecutionScope>),
+    Choose(Vec<ExecutionScope>, String),
     Empty,
 }
 
@@ -12765,7 +13798,7 @@ fn sql_execution(path: &Path, view: Option<&Entity<EditorView>>, cx: &App) -> Sq
             .pop()
             .map_or(SqlExecution::Empty, |scope| SqlExecution::Run(scope.sql));
     }
-    SqlExecution::Choose(candidates)
+    SqlExecution::Choose(candidates, text)
 }
 
 /// The marks a source carries into the tree, the badge of the console and the row above a
@@ -13261,10 +14294,19 @@ fn database_before_row(
 
 /// The SQL Scripts group of the menu of a table or a view: the DDL and the statement
 /// templates the user starts from.
-fn sql_scripts_menu(panel: Entity<DatabasePanel>, source: SourceId, table: Table) -> MenuEntry {
+fn sql_scripts_menu(
+    panel: Entity<DatabasePanel>,
+    source: SourceId,
+    database: Option<String>,
+    table: Table,
+) -> MenuEntry {
     let ddl = panel.clone();
     let ddl_source = source.clone();
     let ddl_table = table.clone();
+    let join = panel.clone();
+    let join_source = source.clone();
+    let join_database = database.clone();
+    let join_table = table.clone();
     let copy = panel.clone();
     let copy_source = source.clone();
     let copy_table = table.clone();
@@ -13272,6 +14314,17 @@ fn sql_scripts_menu(panel: Entity<DatabasePanel>, source: SourceId, table: Table
         MenuEntry::new("Generate DDL to Query Console", move |window, cx| {
             ddl.update(cx, |panel, cx| {
                 panel.generate_ddl_to_console(ddl_source.clone(), ddl_table.clone(), window, cx)
+            })
+        }),
+        MenuEntry::new("Generate JOIN Query", move |window, cx| {
+            join.update(cx, |panel, cx| {
+                panel.generate_join_to_console(
+                    join_source.clone(),
+                    join_database.clone(),
+                    join_table.clone(),
+                    window,
+                    cx,
+                )
             })
         }),
         MenuEntry::new("Copy DDL", move |_, cx| {
@@ -13434,6 +14487,139 @@ impl DatabasePanel {
         None
     }
 
+    /// Runs the `CREATE INDEX` statement of the New Index window and reads the schema of the
+    /// source again once it is done, so the tree shows the index as it is now.
+    pub(crate) fn run_create_index(
+        &mut self,
+        source: SourceId,
+        statement: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.schema_stale.insert(source.clone());
+        self.status = Some(format!(
+            "The index is sent to {}.",
+            self.source_title(&source)
+        ));
+        self.run_sql(source, statement, None, cx);
+        cx.notify();
+    }
+
+    /// Runs the `ALTER INDEX` or `DROP INDEX` statement of the Rename Index and Drop Index
+    /// windows against the database of the table and reads the schema of the source again
+    /// once it is done.
+    pub(crate) fn run_index_statement(
+        &mut self,
+        source: SourceId,
+        database: Option<String>,
+        statement: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.schema_stale.insert(source.clone());
+        self.status = Some(format!(
+            "The index is sent to {}.",
+            self.source_title(&source)
+        ));
+        self.run_sql_in(source, database, statement, None, cx);
+        cx.notify();
+    }
+
+    /// Runs the `CREATE SEQUENCE` statement of the New Sequence window and reads the schema
+    /// of the source again once it is done.
+    pub(crate) fn run_create_sequence(
+        &mut self,
+        source: SourceId,
+        statement: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.schema_stale.insert(source.clone());
+        self.status = Some(format!(
+            "The sequence is sent to {}.",
+            self.source_title(&source)
+        ));
+        self.run_sql(source, statement, None, cx);
+        cx.notify();
+    }
+
+    /// Opens the branches of the tree that hold a table, puts the cursor on its row and
+    /// scrolls the tree to it, as Select in Database Tree does in DataGrip.
+    pub(crate) fn reveal_table(
+        &mut self,
+        source: SourceId,
+        database: Option<String>,
+        table: &Table,
+        cx: &mut Context<Self>,
+    ) {
+        self.unfolded.insert(Fold::Source(source.clone()));
+        if let Some(database) = database.as_ref().filter(|name| !name.is_empty()) {
+            self.unfolded.insert(Fold::Database {
+                source: source.clone(),
+                database: database.clone(),
+            });
+        }
+        self.unfolded.insert(Fold::Schema {
+            source: source.clone(),
+            schema: table.schema.clone(),
+        });
+        let group = if table.kind == TableKind::View {
+            "views"
+        } else {
+            "tables"
+        };
+        self.unfolded.insert(Fold::Group {
+            source: source.clone(),
+            schema: table.schema.clone(),
+            group,
+        });
+        self.expanded
+            .insert((source.clone(), table.schema.clone(), table.name.clone()));
+        let rows = database_tree::entries(&self.tree_input());
+        let paths = database_tree::paths(&rows);
+        let mut exact = None;
+        let mut fallback = None;
+        for (index, row) in rows.iter().enumerate() {
+            if let database_tree::Action::Table {
+                source: known,
+                database: row_database,
+                table: row_table,
+            } = &row.action
+                && known == &source
+                && row_table.name == table.name
+                && row_table.schema == table.schema
+            {
+                if row_database.as_deref() == database.as_deref() {
+                    exact = Some(paths[index].clone());
+                    break;
+                }
+                if fallback.is_none() {
+                    fallback = Some(paths[index].clone());
+                }
+            }
+        }
+        self.selected_cell = None;
+        if let Some(path) = exact.or(fallback) {
+            self.tree_cursor = Some(path);
+            self.tree_reveal = true;
+        }
+        cx.notify();
+    }
+
+    /// Runs the `CREATE VIEW` statement of the Create View window and reads the schema of the
+    /// source again once it is done, so the tree shows the view as it is now.
+    pub(crate) fn run_create_view(
+        &mut self,
+        source: SourceId,
+        statement: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.schema_stale.insert(source.clone());
+        self.status = Some(format!(
+            "The view is sent to {}.",
+            self.source_title(&source)
+        ));
+        self.run_sql(source, statement, None, cx);
+        cx.notify();
+    }
+
     /// Runs the statements of the Modify Table dialog as one script and reads the schema of
     /// the source again once they are done, so the tree shows the table as it is now.
     pub(crate) fn run_modify_table(
@@ -13452,6 +14638,102 @@ impl DatabasePanel {
             self.source_title(&source)
         ));
         self.run_sql(source, text, None, cx);
+        cx.notify();
+    }
+
+    /// Runs the `CREATE FUNCTION` or `CREATE PROCEDURE` statement of the New Function and
+    /// New Procedure windows and reads the schema of the source again once it is done.
+    pub(crate) fn run_create_routine(
+        &mut self,
+        source: SourceId,
+        statement: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.schema_stale.insert(source.clone());
+        self.status = Some(format!(
+            "The routine is sent to {}.",
+            self.source_title(&source)
+        ));
+        self.run_sql(source, statement, None, cx);
+        cx.notify();
+    }
+
+    /// Runs the `CREATE TRIGGER` statement of the New Trigger window and reads the schema of
+    /// the source again once it is done.
+    pub(crate) fn run_create_trigger(
+        &mut self,
+        source: SourceId,
+        statement: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.schema_stale.insert(source.clone());
+        self.status = Some(format!(
+            "The trigger is sent to {}.",
+            self.source_title(&source)
+        ));
+        self.run_sql(source, statement, None, cx);
+        cx.notify();
+    }
+
+    /// Keeps the text a console is about to run in its local history, as DataGrip keeps the
+    /// text of a console before Execute. A file outside the consoles of the sources is not
+    /// touched: the IDE keeps the history of a project file itself.
+    fn record_console_history(&mut self, path: &Path, text: &str) {
+        if database::source_of_console(&self.state_dir, path).is_none() {
+            return;
+        }
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis() as u64);
+        self.console_revisions.record(path, text, at);
+        let _ = self.console_revisions.save(&self.state_dir);
+    }
+
+    /// Opens the Local History window of a console.
+    fn show_console_history(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let revisions = self.console_revisions.revisions_of(&path);
+        let restore_path = path.clone();
+        let panel = cx.entity().downgrade();
+        let on_restore: OnConsoleRestore = Arc::new(move |text, window, cx| {
+            let _ = panel.update(cx, |panel, cx| {
+                panel.restore_console_text(restore_path.clone(), text, window, cx)
+            });
+        });
+        self.show_modal_later(cx, move |_panel, workspace, window, cx| {
+            ConsoleHistoryModal::show(revisions, on_restore, workspace, window, cx);
+        });
+    }
+
+    /// Writes a text of the local history back into a console, both the file and the tab
+    /// that shows it, and opens the console.
+    fn restore_console_text(
+        &mut self,
+        path: PathBuf,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = std::fs::write(&path, &text) {
+            self.status = Some(format!("The console is not restored: {error}"));
+            cx.notify();
+            return;
+        }
+        let view = self.workspace.upgrade().and_then(|workspace| {
+            workspace
+                .read(cx)
+                .view_of(&path)
+                .and_then(|view| view.downcast::<EditorView>().ok())
+        });
+        if let Some(view) = view {
+            view.update(cx, |view, cx| {
+                let len = view.text().map_or(0, |text| text.len());
+                view.replace_text(0..len, &text, cx);
+            });
+        }
+        if let Some(source) = database::source_of_console(&self.state_dir, &path) {
+            self.open_console_tab(source, path, window, cx);
+        }
+        self.status = Some("The console is restored from its local history.".to_owned());
         cx.notify();
     }
 }

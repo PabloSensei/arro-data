@@ -164,15 +164,30 @@ impl TableRef {
     }
 }
 
+/// One key of the sort of a grid: the column and the direction of its order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SortKey {
+    pub column: String,
+    pub ascending: bool,
+}
+
+impl SortKey {
+    pub fn new(column: impl Into<String>, ascending: bool) -> Self {
+        Self {
+            column: column.into(),
+            ascending,
+        }
+    }
+}
+
 /// One page of a table: the filter of the user, the sort of the grid and the rows to read.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PageQuery {
     pub table: TableRef,
     /// The text of the user after `WHERE`, without the keyword itself.
     pub filter: String,
-    /// The name of the sorted column; `None` keeps the order of the table.
-    pub sort: Option<String>,
-    pub ascending: bool,
+    /// The sorted columns in order: the first one decides, the rest break its ties.
+    pub sorts: Vec<SortKey>,
     /// The columns that tell a row apart, for a product that pages only in an order.
     pub key: Vec<String>,
     pub offset: usize,
@@ -202,12 +217,19 @@ impl PageQuery {
     /// refuses `OFFSET … FETCH NEXT` without one, so a table without a sort is ordered by
     /// its key, and a table without a key by a constant that keeps the order of the table.
     fn order_clause(&self, dialect: Dialect) -> String {
-        if let Some(column) = &self.sort {
-            return format!(
-                " ORDER BY {} {}",
-                dialect.quote_name(column),
-                if self.ascending { "ASC" } else { "DESC" }
-            );
+        if !self.sorts.is_empty() {
+            let columns: Vec<String> = self
+                .sorts
+                .iter()
+                .map(|key| {
+                    format!(
+                        "{} {}",
+                        dialect.quote_name(&key.column),
+                        if key.ascending { "ASC" } else { "DESC" }
+                    )
+                })
+                .collect();
+            return format!(" ORDER BY {}", columns.join(", "));
         }
         if !dialect.needs_order_for_paging() {
             return String::new();
@@ -976,8 +998,7 @@ mod tests {
         let query = PageQuery {
             table: table(),
             filter: "AGE > 18".into(),
-            sort: Some("NAME".into()),
-            ascending: false,
+            sorts: vec![SortKey::new("NAME", false)],
             key: vec!["ID".into()],
             offset: 500,
             limit: 500,
@@ -996,6 +1017,105 @@ mod tests {
         assert_eq!(
             query.count_sql(Dialect::MySql),
             "SELECT COUNT(*) FROM `PUBLIC`.`OWNERS` WHERE (AGE > 18)"
+        );
+    }
+
+    #[test]
+    fn a_page_query_orders_by_several_keys_in_their_order_and_directions() {
+        let query = PageQuery {
+            table: table(),
+            sorts: vec![
+                SortKey::new("NAME", true),
+                SortKey::new("AGE", false),
+                SortKey::new("ID", true),
+            ],
+            limit: 10,
+            ..PageQuery::default()
+        };
+
+        assert_eq!(
+            query.sql(Dialect::Sqlite),
+            "SELECT * FROM \"PUBLIC\".\"OWNERS\" \
+             ORDER BY \"NAME\" ASC, \"AGE\" DESC, \"ID\" ASC LIMIT 10 OFFSET 0"
+        );
+        assert_eq!(
+            query.sql(Dialect::PostgreSql),
+            "SELECT * FROM \"PUBLIC\".\"OWNERS\" \
+             ORDER BY \"NAME\" ASC, \"AGE\" DESC, \"ID\" ASC LIMIT 10 OFFSET 0"
+        );
+        assert_eq!(
+            query.sql(Dialect::MySql),
+            "SELECT * FROM `PUBLIC`.`OWNERS` \
+             ORDER BY `NAME` ASC, `AGE` DESC, `ID` ASC LIMIT 10 OFFSET 0"
+        );
+        assert_eq!(
+            query.sql(Dialect::SqlServer),
+            "SELECT * FROM \"PUBLIC\".\"OWNERS\" \
+             ORDER BY \"NAME\" ASC, \"AGE\" DESC, \"ID\" ASC \
+             OFFSET 0 ROWS FETCH NEXT 10 ROWS ONLY"
+        );
+    }
+
+    #[test]
+    fn a_single_sort_key_and_an_empty_sort_keep_the_order_rule() {
+        let single = PageQuery {
+            table: table(),
+            sorts: vec![SortKey::new("NAME", false)],
+            limit: 5,
+            ..PageQuery::default()
+        };
+        assert_eq!(
+            single.sql(Dialect::MySql),
+            "SELECT * FROM `PUBLIC`.`OWNERS` ORDER BY `NAME` DESC LIMIT 5 OFFSET 0"
+        );
+        assert_eq!(
+            single.sql(Dialect::Sqlite),
+            "SELECT * FROM \"PUBLIC\".\"OWNERS\" ORDER BY \"NAME\" DESC LIMIT 5 OFFSET 0"
+        );
+
+        let mut empty = PageQuery {
+            table: table(),
+            key: vec!["ID".into()],
+            limit: 5,
+            ..PageQuery::default()
+        };
+        assert!(!empty.sql(Dialect::PostgreSql).contains("ORDER BY"));
+        assert!(!empty.sql(Dialect::Sqlite).contains("ORDER BY"));
+        assert!(!empty.sql(Dialect::MySql).contains("ORDER BY"));
+        assert_eq!(
+            empty.sql(Dialect::SqlServer),
+            "SELECT * FROM \"PUBLIC\".\"OWNERS\" ORDER BY \"ID\" ASC \
+             OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY"
+        );
+        empty.key.clear();
+        assert_eq!(
+            empty.sql(Dialect::SqlServer),
+            "SELECT * FROM \"PUBLIC\".\"OWNERS\" ORDER BY (SELECT NULL) \
+             OFFSET 0 ROWS FETCH NEXT 5 ROWS ONLY"
+        );
+        assert_eq!(
+            empty.count_sql(Dialect::SqlServer),
+            "SELECT COUNT(*) FROM \"PUBLIC\".\"OWNERS\""
+        );
+    }
+
+    #[test]
+    fn a_sort_key_quotes_a_name_with_quotes_inside_it() {
+        let query = PageQuery {
+            table: table(),
+            sorts: vec![SortKey::new("A\"B", true), SortKey::new("A`B", false)],
+            limit: 1,
+            ..PageQuery::default()
+        };
+        assert!(
+            query
+                .sql(Dialect::PostgreSql)
+                .contains("ORDER BY \"A\"\"B\" ASC, \"A`B\" DESC")
+        );
+        assert!(
+            query
+                .sql(Dialect::MySql)
+                .contains("ORDER BY `A\"B` ASC, `A``B` DESC")
         );
     }
 
@@ -1421,8 +1541,7 @@ mod tests {
         );
 
         // A chosen sort wins over the key, and the other products need no order at all.
-        query.sort = Some("NAME".into());
-        query.ascending = true;
+        query.sorts = vec![SortKey::new("NAME", true)];
         assert_eq!(
             query.sql(Dialect::SqlServer),
             "SELECT * FROM \"PUBLIC\".\"OWNERS\" ORDER BY \"NAME\" ASC \

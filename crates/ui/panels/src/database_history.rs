@@ -210,6 +210,47 @@ impl QueryHistoryDialog {
         cx.write_to_clipboard(ClipboardItem::new_string(sql));
     }
 
+    /// Copies the SQL of the entry with `id` without changing the choice.
+    fn copy_entry(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(sql) = self.store.get(id).map(|entry| entry.sql.clone()) else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(sql));
+    }
+
+    /// Removes the entry with `id`. When the chosen query goes, the next query of the
+    /// visible list takes its place, or the one before it when the last row was chosen.
+    fn remove_entry(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.store.get(id).is_none() {
+            return;
+        }
+        let before = self.visible_ids();
+        let index = before.iter().position(|known| *known == id);
+        let was_selected = self.selected == Some(id);
+        if !self.store.remove(id) {
+            return;
+        }
+        self.persist(cx);
+        if !was_selected {
+            self.refresh_visible(cx);
+            return;
+        }
+        let after = self.visible_ids();
+        self.selected = match index {
+            Some(index) if index < after.len() => Some(after[index]),
+            Some(_) => after.last().copied(),
+            None => after.first().copied(),
+        };
+        cx.notify();
+    }
+
+    fn remove_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected else {
+            return;
+        };
+        self.remove_entry(id, cx);
+    }
+
     fn toggle_star(&mut self, id: u64, cx: &mut Context<Self>) {
         if self.store.get(id).is_none() {
             return;
@@ -337,6 +378,10 @@ impl QueryHistoryDialog {
             }
             "down" => {
                 self.step(1, cx);
+                cx.stop_propagation();
+            }
+            "delete" => {
+                self.remove_selected(cx);
                 cx.stop_propagation();
             }
             _ => {}
@@ -531,6 +576,30 @@ impl QueryHistoryDialog {
                 cx.stop_propagation();
                 this.toggle_star(id, cx);
             }));
+            let copy = icon_button(
+                format!("database-history-copy-{index}"),
+                "general/copy",
+                "Copy SQL",
+                None,
+                theme,
+            )
+            .debug_selector(move || format!("database-history-copy-{index}"))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.copy_entry(id, cx);
+            }));
+            let delete = icon_button(
+                format!("database-history-delete-{index}"),
+                "general/delete",
+                "Delete Query",
+                None,
+                theme,
+            )
+            .debug_selector(move || format!("database-history-delete-{index}"))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.remove_entry(id, cx);
+            }));
             let row = div()
                 .id(("database-history-row", index))
                 .debug_selector(move || format!("database-history-row-{index}"))
@@ -576,7 +645,9 @@ impl QueryHistoryDialog {
                         })
                         .child(status),
                 )
-                .child(star);
+                .child(star)
+                .child(copy)
+                .child(delete);
             rows.push(row.into_any_element());
         }
         if rows.is_empty() {

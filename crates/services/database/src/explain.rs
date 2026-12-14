@@ -48,6 +48,22 @@ pub fn explain_statement(dialect: Dialect, statement: &str) -> String {
     }
 }
 
+/// The statement that runs `statement` and plans what it did: the steps with their actual
+/// time and rows on the products that answer in JSON, or the text plan of MySQL, MariaDB and
+/// H2. A product without an analyze form keeps its plain `EXPLAIN`.
+pub fn explain_analyze_statement(dialect: Dialect, statement: &str) -> String {
+    let statement = statement.trim().trim_end_matches(';');
+    match dialect {
+        Dialect::PostgreSql => format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {statement}"),
+        Dialect::MySql | Dialect::MariaDb | Dialect::H2 => {
+            format!("EXPLAIN ANALYZE {statement}")
+        }
+        Dialect::Sqlite | Dialect::Oracle | Dialect::SqlServer => {
+            explain_statement(dialect, statement)
+        }
+    }
+}
+
 /// The answer of an explain as a plan: the tree a product gave, or the text of its rows.
 pub fn plan_of(dialect: Dialect, columns: &[Column], rows: &[Vec<Value>]) -> ExplainPlan {
     let nodes = match dialect {
@@ -137,6 +153,34 @@ fn json_node(value: &Json) -> ExplainNode {
     if !numbers.is_empty() {
         label.push_str("  ");
         label.push_str(&numbers.join(" "));
+    }
+    // An analyzed plan adds what the step really did: its time, its rows and the pages it
+    // read or found in the cache.
+    let actual_time = field("Actual Total Time").and_then(Json::as_f64);
+    let actual_rows = field("Actual Rows").and_then(Json::as_u64);
+    let loops = field("Actual Loops").and_then(Json::as_u64);
+    let hits = field("Shared Hit Blocks").and_then(Json::as_u64);
+    let reads = field("Shared Read Blocks").and_then(Json::as_u64);
+    let mut actual: Vec<String> = Vec::new();
+    if let Some(time) = actual_time {
+        actual.push(format!("actual time={time:.3}ms"));
+    }
+    if let Some(rows) = actual_rows {
+        actual.push(format!("actual rows={rows}"));
+    }
+    if let Some(loops) = loops.filter(|loops| *loops > 1) {
+        actual.push(format!("loops={loops}"));
+    }
+    if hits.is_some() || reads.is_some() {
+        actual.push(format!(
+            "buffers hit={} read={}",
+            hits.unwrap_or(0),
+            reads.unwrap_or(0)
+        ));
+    }
+    if !actual.is_empty() {
+        label.push_str("  ");
+        label.push_str(&actual.join(" "));
     }
     let children = field("Plans")
         .and_then(Json::as_array)
@@ -304,5 +348,45 @@ mod tests {
             plan.text,
             "SELECT\n    OWNERS.ID\n    /* PUBLIC.OWNERS.tableScan */"
         );
+    }
+
+    #[test]
+    fn every_dialect_writes_its_own_explain_analyze() {
+        let statement = "SELECT * FROM OWNERS WHERE ID = 1;";
+        assert_eq!(
+            explain_analyze_statement(Dialect::PostgreSql, statement),
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT * FROM OWNERS WHERE ID = 1"
+        );
+        assert_eq!(
+            explain_analyze_statement(Dialect::MySql, statement),
+            "EXPLAIN ANALYZE SELECT * FROM OWNERS WHERE ID = 1"
+        );
+        assert_eq!(
+            explain_analyze_statement(Dialect::H2, statement),
+            "EXPLAIN ANALYZE SELECT * FROM OWNERS WHERE ID = 1"
+        );
+        assert_eq!(
+            explain_analyze_statement(Dialect::Sqlite, statement),
+            "EXPLAIN QUERY PLAN SELECT * FROM OWNERS WHERE ID = 1"
+        );
+    }
+
+    #[test]
+    fn an_analyzed_json_plan_shows_actual_time_rows_and_buffers() {
+        let columns = vec![column("QUERY PLAN")];
+        let rows = vec![vec![Value::Text(
+            r#"[{"Plan":{"Node Type":"Seq Scan","Relation Name":"owners",
+                 "Total Cost":1.1,"Plan Rows":10,
+                 "Actual Total Time":0.042,"Actual Rows":10,"Actual Loops":1,
+                 "Shared Hit Blocks":4,"Shared Read Blocks":2}}]"#
+                .into(),
+        )]];
+        let plan = plan_of(Dialect::PostgreSql, &columns, &rows);
+        let label = &plan.nodes[0].label;
+        assert!(label.contains("cost=1.10 rows=10"), "{label}");
+        assert!(label.contains("actual time=0.042ms"), "{label}");
+        assert!(label.contains("actual rows=10"), "{label}");
+        assert!(label.contains("buffers hit=4 read=2"), "{label}");
+        assert!(!label.contains("loops="), "one loop is left out: {label}");
     }
 }

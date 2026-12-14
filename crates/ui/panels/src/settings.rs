@@ -3765,6 +3765,9 @@ impl Render for SettingsView {
                                     workspace::COMPLETION_DELAY_STEP_MS as f32
                                 }
                                 SettingField::RightMargin => workspace::RIGHT_MARGIN_STEP as f32,
+                                SettingField::SqlResultRows => {
+                                    workspace::SQL_RESULT_ROWS_STEP as f32
+                                }
                                 SettingField::MemoryLowMegabytes => {
                                     workspace::MEMORY_LOW_STEP_MB as f32
                                 }

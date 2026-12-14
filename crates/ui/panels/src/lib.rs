@@ -265,6 +265,14 @@ mod window_tests_window;
 
 #[cfg(all(test, windows))]
 mod window_tests_data_grid;
+#[cfg(all(test, windows))]
+mod window_tests_data_html;
+#[cfg(all(test, windows))]
+mod window_tests_data_multisort;
+#[cfg(all(test, windows))]
+mod window_tests_data_resize;
+#[cfg(all(test, windows))]
+mod window_tests_data_result_columns;
 #[cfg(test)]
 mod window_tests_database;
 #[cfg(test)]
@@ -746,6 +754,9 @@ mod window_tests_data;
 
 #[cfg(all(test, windows))]
 mod window_tests_data_ddl;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_join;
 
 #[cfg(all(test, windows))]
 mod window_tests_data_backup;
@@ -2810,6 +2821,9 @@ mod window_tests_console_scroll;
 mod window_tests_database_tree_keys;
 
 #[cfg(all(test, windows))]
+mod window_tests_data_source_actions;
+
+#[cfg(all(test, windows))]
 mod window_tests_data_console;
 
 #[cfg(all(test, windows))]
@@ -2851,6 +2865,9 @@ mod window_tests_data_quick_doc;
 
 #[cfg(all(test, windows))]
 mod window_tests_data_history;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_history_manage;
 
 #[cfg(all(test, windows))]
 mod window_tests_data_dg_extras;
@@ -2900,8 +2917,16 @@ mod window_tests_data_result_diff;
 
 mod database_go_to;
 
+mod database_goto_row;
+
 #[cfg(all(test, windows))]
 mod window_tests_data_go_to;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_goto_row;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_caret_object;
 
 #[cfg(all(test, windows))]
 mod window_tests_data_batch11;
@@ -2911,10 +2936,69 @@ mod database_chooser;
 #[cfg(all(test, windows))]
 mod window_tests_data_chooser;
 
+mod database_chart;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_chart;
+
+mod database_referencing;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_referencing;
+
+mod database_view;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_view;
+
+mod database_index;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_index;
+
+mod database_index_manage;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_index_manage;
+
+mod database_sequence;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_sequence;
+
+mod database_shortcuts;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_shortcuts;
+
+mod database_routine;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_routine;
+
+mod database_trigger;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_trigger;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_columns;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_reveal;
+
 mod database_console_manage;
 
 #[cfg(all(test, windows))]
 mod window_tests_data_console_manage;
+
+mod database_console_history;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_console_history;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_fk;
 
 mod database_bookmarks;
 

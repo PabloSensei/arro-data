@@ -64,6 +64,10 @@ const EXCEPTIONS: &[(&str, &str)] = &[
         "the paste history picker: a list of copied texts without fields or buttons",
     ),
     (
+        "crates/ui/panels/src/database_data.rs",
+        "the column resize handles of the data grid: absolutely positioned strips over the headers, not windows",
+    ),
+    (
         "crates/ui/panels/src/docker.rs",
         "the splitter between the tree and the log of the Docker window takes the pointer for a drag, and the console rows stand over nothing",
     ),

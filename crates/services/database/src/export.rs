@@ -1,5 +1,5 @@
 //! The text of a result as a file: comma-separated values, tab-separated values, JSON,
-//! Markdown or the `INSERT` statements of its rows.
+//! Markdown, the `INSERT` statements of its rows or an HTML table.
 //!
 //! An export reads the whole statement again, so its text may be long. [`Exporter`]
 //! builds it one batch at a time and the window writes it once: the rows are never kept
@@ -20,6 +20,7 @@ pub enum ExportFormat {
     Json,
     Markdown,
     SqlInsert,
+    Html,
 }
 
 impl ExportFormat {
@@ -31,6 +32,7 @@ impl ExportFormat {
             Self::Json => "JSON",
             Self::Markdown => "Markdown",
             Self::SqlInsert => "SQL INSERT",
+            Self::Html => "HTML",
         }
     }
 
@@ -42,24 +44,26 @@ impl ExportFormat {
             Self::Json => "json",
             Self::Markdown => "md",
             Self::SqlInsert => "sql",
+            Self::Html => "html",
         }
     }
 
     /// The formats of the dialog, in the order it shows them.
-    pub fn all() -> [Self; 5] {
+    pub fn all() -> [Self; 6] {
         [
             Self::Csv,
             Self::Tsv,
             Self::Json,
             Self::Markdown,
             Self::SqlInsert,
+            Self::Html,
         ]
     }
 }
 
 /// The text of an export, built from the columns and then from each batch of rows. A
 /// missing value is an empty field of a CSV or a TSV, `null` of the JSON, an empty cell of
-/// the Markdown and `NULL` of a statement.
+/// the Markdown and HTML tables and `NULL` of a statement.
 pub struct Exporter {
     format: ExportFormat,
     dialect: Dialect,
@@ -85,6 +89,16 @@ impl Exporter {
     /// The columns of the result. A format with a header writes it here.
     pub fn start(&mut self, columns: &[Column]) {
         self.columns = columns.to_vec();
+        if self.format == ExportFormat::Html {
+            self.text.push_str("<table>\n<thead>\n<tr>");
+            for column in columns {
+                self.text.push_str("<th>");
+                self.text.push_str(&html_field(&column.name));
+                self.text.push_str("</th>");
+            }
+            self.text.push_str("</tr>\n</thead>\n<tbody>\n");
+            return;
+        }
         if columns.is_empty() {
             return;
         }
@@ -115,7 +129,7 @@ impl Exporter {
                 let rule = vec!["---"; columns.len()].join(" | ");
                 self.text.push_str(&format!("| {rule} |\n"));
             }
-            ExportFormat::SqlInsert => {}
+            ExportFormat::SqlInsert | ExportFormat::Html => {}
         }
     }
 
@@ -183,6 +197,19 @@ impl Exporter {
                 ));
                 self.text.push_str(";\n");
             }
+            ExportFormat::Html => {
+                self.text.push_str("<tr>");
+                for value in row {
+                    let text = match value {
+                        Value::Null => String::new(),
+                        other => other.text(),
+                    };
+                    self.text.push_str("<td>");
+                    self.text.push_str(&html_field(&text));
+                    self.text.push_str("</td>");
+                }
+                self.text.push_str("</tr>\n");
+            }
         }
         self.rows += 1;
     }
@@ -199,6 +226,13 @@ impl Exporter {
                 0 => return "[]\n".to_owned(),
                 _ => self.text.push_str("\n]\n"),
             }
+        }
+        if self.format == ExportFormat::Html {
+            if self.text.is_empty() {
+                self.text
+                    .push_str("<table>\n<thead>\n<tr></tr>\n</thead>\n<tbody>\n");
+            }
+            self.text.push_str("</tbody>\n</table>\n");
         }
         self.text
     }
@@ -285,6 +319,15 @@ pub(crate) fn tsv_field(text: &str) -> String {
     } else {
         text.to_owned()
     }
+}
+
+/// One cell of an HTML table: the markup characters are escaped.
+pub(crate) fn html_field(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 /// One cell of a Markdown table: a pipe is escaped and a line break is a `<br>`.
@@ -445,6 +488,61 @@ mod tests {
     }
 
     #[test]
+    fn an_html_export_writes_a_table_with_escaped_names_and_cells() {
+        assert_eq!(
+            export(ExportFormat::Html),
+            "<table>\n\
+             <thead>\n\
+             <tr><th>ID</th><th>NAME</th><th>NOTE</th></tr>\n\
+             </thead>\n\
+             <tbody>\n\
+             <tr><td>1</td><td>Ann, &quot;A&quot;</td><td></td></tr>\n\
+             <tr><td>2</td><td>Bob\nline</td><td>it&#39;s</td></tr>\n\
+             </tbody>\n\
+             </table>\n"
+        );
+        assert_eq!(
+            html_field("<a href=\"x\" title='y'>&</a>"),
+            "&lt;a href=&quot;x&quot; title=&#39;y&#39;&gt;&amp;&lt;/a&gt;"
+        );
+        let escaped_column = column("A<B>&\"'");
+        let mut exporter = Exporter::new(ExportFormat::Html, Dialect::H2, TableRef::default());
+        exporter.start(&[escaped_column]);
+        assert_eq!(
+            exporter.finish(),
+            "<table>\n\
+             <thead>\n\
+             <tr><th>A&lt;B&gt;&amp;&quot;&#39;</th></tr>\n\
+             </thead>\n\
+             <tbody>\n\
+             </tbody>\n\
+             </table>\n",
+            "a result without rows keeps an empty body"
+        );
+        assert_eq!(
+            Exporter::new(ExportFormat::Html, Dialect::H2, TableRef::default()).finish(),
+            "<table>\n\
+             <thead>\n\
+             <tr></tr>\n\
+             </thead>\n\
+             <tbody>\n\
+             </tbody>\n\
+             </table>\n",
+            "an exporter that was never given columns still writes a table"
+        );
+    }
+
+    #[test]
+    fn the_html_format_names_its_title_extension_and_place_in_the_list() {
+        assert_eq!(ExportFormat::Html.title(), "HTML");
+        assert_eq!(ExportFormat::Html.extension(), "html");
+        let all = ExportFormat::all();
+        assert_eq!(all.len(), 6);
+        assert!(all.contains(&ExportFormat::Html));
+        assert_eq!(all.last(), Some(&ExportFormat::Html));
+    }
+
+    #[test]
     fn a_selection_takes_the_columns_and_the_rows_that_the_copy_names() {
         let columns = vec![column("ID"), column("NAME")];
         let rows = vec![vec![Value::Integer(1), Value::Text("Ann".into())]];
@@ -489,6 +587,23 @@ mod tests {
                 &rows
             ),
             "| ID | NAME |\n| --- | --- |\n| 1 | Ann |\n"
+        );
+        assert_eq!(
+            format_selection(
+                ExportFormat::Html,
+                Dialect::H2,
+                table.clone(),
+                &columns,
+                &rows
+            ),
+            "<table>\n\
+             <thead>\n\
+             <tr><th>ID</th><th>NAME</th></tr>\n\
+             </thead>\n\
+             <tbody>\n\
+             <tr><td>1</td><td>Ann</td></tr>\n\
+             </tbody>\n\
+             </table>\n"
         );
         assert_eq!(
             format_selection(ExportFormat::SqlInsert, Dialect::H2, table, &columns, &rows),

@@ -439,6 +439,56 @@ fn explain_plan_opens_the_plan_of_the_statement_as_a_tree(cx: &mut TestAppContex
 }
 
 #[ui_kit::gpui::test]
+fn explain_analyze_runs_the_statement_and_keeps_the_actual_numbers(cx: &mut TestAppContext) {
+    let (window, panel) = source_shown(
+        cx,
+        "sql-explain-analyze",
+        DriverKind::PostgreSql,
+        names(&[]),
+    );
+    let plan = ResultSet {
+        columns: vec![column("QUERY PLAN", "TEXT")],
+        rows: vec![vec![Value::Text(
+            r#"[{"Plan":{"Node Type":"Seq Scan","Relation Name":"owners",
+                 "Total Cost":1.0,"Plan Rows":2,
+                 "Actual Total Time":0.5,"Actual Rows":2,"Actual Loops":1,
+                 "Shared Hit Blocks":3,"Shared Read Blocks":0}}]"#
+                .into(),
+        )]],
+        update_count: None,
+        truncated: false,
+    };
+    panel.update(cx, |panel, _| {
+        panel.scripted_console_replies_for_test(vec![plan]);
+    });
+    let console = console_of(cx, &panel);
+    fs::write(&console, "SELECT * FROM OWNERS;\n").unwrap();
+    open_path(cx, window, &console);
+
+    panel.update(cx, |panel, cx| {
+        panel.explain_analyze(SourceId::new(SOURCE), "SELECT * FROM OWNERS".into(), cx)
+    });
+    wait_for_signal(cx, "the analyzed plan", |cx| {
+        !panel
+            .read_with(cx, |panel, _| panel.plans_for_test())
+            .is_empty()
+    });
+    let plans = panel.read_with(cx, |panel, _| panel.plans_for_test());
+    assert_eq!(
+        plans[0].0,
+        "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT * FROM OWNERS"
+    );
+    let plan = plans[0].1.as_ref().expect("the plan is read");
+    let label = &plan.nodes[0].label;
+    assert!(label.contains("actual time=0.500ms"), "{label}");
+    assert!(label.contains("actual rows=2"), "{label}");
+    assert!(label.contains("buffers hit=3 read=0"), "{label}");
+    draw(cx, window);
+    let row = bounds_of(cx, window, "database-result-plan-row");
+    assert!(row.size.width > ui_kit::px(0.), "the plan is drawn");
+}
+
+#[ui_kit::gpui::test]
 fn a_statement_with_a_placeholder_asks_for_its_value_and_finds_the_row(cx: &mut TestAppContext) {
     let (window, panel) = source_shown(cx, "sql-parameters", DriverKind::H2, names(&["Ann"]));
     panel.update(cx, |panel, _| {

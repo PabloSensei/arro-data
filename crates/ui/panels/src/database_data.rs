@@ -5,12 +5,13 @@
 //! through [`DatabasePanel`], which owns the connection and polls the helper, so the
 //! view never waits for a database on the thread that draws it.
 
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use database::{
     Column, ColumnProfile, DataModel, Dialect, ExportFormat, PageQuery, Plan, RowKind,
-    SelectionStats, SourceId, Table, TableKind, TableRef, Value, compute_column_stats,
+    SelectionStats, SortKey, SourceId, Table, TableKind, TableRef, Value, compute_column_stats,
     format_selection, identifying_columns, insert_literal, selection_stats, tsv,
 };
 use ui_kit::gpui::{
@@ -22,6 +23,7 @@ use ui_kit::prelude::*;
 use ui_kit::*;
 use workspace::Workspace;
 
+use crate::database_goto_row::{GoToRow, GoToRowModal};
 use crate::database_panel::{
     DataCommand, DataEvent, DataRequest, DataTicket, DatabasePanel, small_button, where_condition,
 };
@@ -29,6 +31,13 @@ use crate::database_stats::{ColumnStatsModal, StatsFilter};
 
 /// The width of a cell of the data grid.
 const CELL_WIDTH: f32 = 160.;
+/// The narrowest and the widest a column of the grid can be made.
+const COLUMN_MIN_WIDTH: f32 = 60.;
+const COLUMN_MAX_WIDTH: f32 = 600.;
+/// The width of the grab strip at the right edge of a column header.
+const RESIZE_HANDLE_WIDTH: f32 = SPACE_M;
+/// The share of the font size that an average character takes, for the width that fits a column.
+const AUTO_FIT_CHAR_WIDTH: f32 = 0.62;
 /// The height of a row of the data grid.
 const DATA_ROW_HEIGHT: f32 = 24.;
 /// The height of the field of the filter.
@@ -222,6 +231,15 @@ struct Drag {
     index: usize,
 }
 
+/// A drag of the right edge of a column header: the column, where the pointer started and
+/// the width it had then.
+#[derive(Clone, Copy, Debug)]
+struct ColumnResize {
+    column: usize,
+    start_x: f32,
+    width: f32,
+}
+
 /// What a copy takes from the grid: the cells of the bounding box of the selection, in the
 /// order of the table.
 struct Copied {
@@ -283,8 +301,14 @@ pub struct DatabaseDataView {
     total: Option<u64>,
     filter: TextField,
     filter_active: bool,
-    /// The column the rows are sorted by and whether the order is ascending.
-    sort: Option<(String, bool)>,
+    /// The condition the tab opens with, when a link to a row of another table opened it.
+    pending_filter: Option<String>,
+    /// The row of the page being read that Go to Row asked for, as an index within that page.
+    pending_goto_row: Option<usize>,
+    /// The column Go to Row keeps on the cell it selects, when the column is drawn.
+    pending_goto_column: Option<usize>,
+    /// The columns the rows are sorted by and their directions, in the order of the sort.
+    sorts: Vec<(String, bool)>,
     /// The caret: the cell that the keys and the edits act on.
     selected: Option<(usize, usize)>,
     /// The cell that Shift extends the selection from.
@@ -310,6 +334,13 @@ pub struct DatabaseDataView {
     /// The grid is turned: the columns of the table are the rows of the grid, and the rows
     /// of the table are its columns.
     transpose: bool,
+    /// The columns the grid hides, by their index in the columns of the result.
+    hidden_columns: HashSet<usize>,
+    /// The widths the user dragged or fitted, by their index in the columns of the result.
+    /// A column that is not here keeps `CELL_WIDTH`; a hidden column keeps its width.
+    column_widths: HashMap<usize, f32>,
+    /// The drag of the right edge of a column header, while the button is held.
+    column_resize: Option<ColumnResize>,
     /// The panel of the full value of the selected cell is open.
     value_editor_open: bool,
     /// The field of the value editor takes the keys.
@@ -353,7 +384,10 @@ impl DatabaseDataView {
             total: None,
             filter: TextField::default(),
             filter_active: false,
-            sort: None,
+            pending_filter: None,
+            pending_goto_row: None,
+            pending_goto_column: None,
+            sorts: Vec::new(),
             selected: None,
             anchor: None,
             rects: Vec::new(),
@@ -369,6 +403,9 @@ impl DatabaseDataView {
             submit: None,
             reload_after_commit: false,
             transpose: false,
+            hidden_columns: HashSet::new(),
+            column_widths: HashMap::new(),
+            column_resize: None,
             value_editor_open: false,
             value_editor_active: false,
             value_editor_cell: None,
@@ -386,6 +423,19 @@ impl DatabaseDataView {
     pub(crate) fn with_database(mut self, database: Option<String>) -> Self {
         self.database = database;
         self
+    }
+
+    /// Sets the condition the first page is read with, as the link to a row of another
+    /// table writes it.
+    pub(crate) fn with_filter(mut self, condition: Option<String>) -> Self {
+        self.pending_filter = condition;
+        self
+    }
+
+    /// Puts a condition into the filter field and reads the first page with it, as the
+    /// link to a row of another table asks.
+    pub(crate) fn apply_filter(&mut self, condition: String, cx: &mut Context<Self>) {
+        self.filter_by_value(condition, cx);
     }
 
     /// The database the tab reads, for the window tests.
@@ -418,6 +468,9 @@ impl DatabaseDataView {
 
     /// Starts reading the first page; the panel calls it after the tab is in place.
     pub(crate) fn start(&mut self, cx: &mut Context<Self>) {
+        if let Some(condition) = self.pending_filter.take() {
+            self.filter = TextField::from_text(condition);
+        }
         self.load(cx);
     }
 
@@ -425,6 +478,18 @@ impl DatabaseDataView {
     #[cfg(test)]
     pub(crate) fn filter_for_test(&self) -> String {
         self.filter.text.clone()
+    }
+
+    /// The columns the grid draws, for the window tests.
+    #[cfg(test)]
+    pub(crate) fn visible_columns_for_test(&self) -> Vec<usize> {
+        self.visible_columns()
+    }
+
+    /// The width of a column of the grid, for the window tests.
+    #[cfg(test)]
+    pub(crate) fn column_width_for_test(&self, column: usize) -> f32 {
+        self.column_width(column)
     }
 
     /// The page the tab shows, for the window tests.
@@ -436,6 +501,12 @@ impl DatabaseDataView {
     #[cfg(test)]
     pub(crate) fn total_for_test(&self) -> Option<u64> {
         self.total
+    }
+
+    /// The row of the next page that Go to Row waits for, for the window tests.
+    #[cfg(test)]
+    pub(crate) fn pending_goto_for_test(&self) -> Option<usize> {
+        self.pending_goto_row
     }
 
     #[cfg(test)]
@@ -543,10 +614,16 @@ impl DatabaseDataView {
         self.row_number(row)
     }
 
-    /// The column the rows are sorted by and whether they ascend, for the window tests.
+    /// The first column the rows are sorted by and whether it ascends, for the window tests.
     #[cfg(test)]
     pub(crate) fn sort_for_test(&self) -> Option<(String, bool)> {
-        self.sort.clone()
+        self.sorts.first().cloned()
+    }
+
+    /// The columns the rows are sorted by, in order, for the window tests.
+    #[cfg(test)]
+    pub(crate) fn sorts_for_test(&self) -> Vec<(String, bool)> {
+        self.sorts.clone()
     }
 
     /// The horizontal offset of the rows, for the window tests. It is negative once the
@@ -573,8 +650,11 @@ impl DatabaseDataView {
         PageQuery {
             table: self.table_ref(),
             filter: self.filter.text.clone(),
-            sort: self.sort.as_ref().map(|(name, _)| name.clone()),
-            ascending: self.sort.as_ref().is_none_or(|(_, ascending)| *ascending),
+            sorts: self
+                .sorts
+                .iter()
+                .map(|(name, ascending)| SortKey::new(name.clone(), *ascending))
+                .collect(),
             key: self
                 .key
                 .iter()
@@ -597,6 +677,8 @@ impl DatabaseDataView {
             cx.notify();
             return;
         }
+        self.pending_goto_row = None;
+        self.pending_goto_column = None;
         let query = self.page_query();
         self.rows_buffer.clear();
         self.error = None;
@@ -707,6 +789,8 @@ impl DatabaseDataView {
                 }
                 self.in_flight = None;
                 if cancelled {
+                    self.pending_goto_row = None;
+                    self.pending_goto_column = None;
                     self.status = Some("The statement was cancelled.".to_owned());
                     cx.notify();
                     return;
@@ -748,6 +832,8 @@ impl DatabaseDataView {
             }
             DataEvent::Error(message) => {
                 self.in_flight = None;
+                self.pending_goto_row = None;
+                self.pending_goto_column = None;
                 match ticket.request {
                     DataRequest::Statement(index) => self.failed_submit(index, message, cx),
                     DataRequest::Commit | DataRequest::Rollback => {
@@ -786,6 +872,22 @@ impl DatabaseDataView {
         self.selected = None;
         self.rects.clear();
         self.error = None;
+        let pending_column = self.pending_goto_column.take();
+        if let Some(row) = self.pending_goto_row.take() {
+            if row < self.model.row_count() {
+                let visible = self.visible_columns();
+                let column = pending_column
+                    .filter(|column| visible.contains(column))
+                    .or_else(|| visible.first().copied())
+                    .unwrap_or(0);
+                self.select_cell(row, column);
+                self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
+            } else {
+                let number = self.page * self.page_rows + row + 1;
+                self.error = Some(format!("Row {number} is not in the loaded rows."));
+            }
+            cx.notify();
+        }
         let query = self.page_query();
         self.send(DataRequest::Count, query.count_sql(self.dialect), cx);
     }
@@ -1159,6 +1261,417 @@ impl DatabaseDataView {
         self.load(cx);
     }
 
+    /// Moves the caret to the cell of row `row` (1-based) in the first visible column, or
+    /// keeps the visible column it was in. A row on another page reads that page first.
+    pub(crate) fn go_to_row(&mut self, row: usize, cx: &mut Context<Self>) {
+        if row == 0 {
+            self.status = None;
+            self.error = Some("The row number starts at 1.".to_owned());
+            cx.notify();
+            return;
+        }
+        let index = row - 1;
+        let target_page = index / self.page_rows;
+        let page_index = index - target_page * self.page_rows;
+        if target_page == self.page && page_index < self.model.row_count() {
+            self.pending_goto_row = None;
+            self.pending_goto_column = None;
+            self.error = None;
+            self.status = None;
+            let column = self.goto_column();
+            self.select_cell(page_index, column);
+            self.scroll
+                .scroll_to_item(page_index, ScrollStrategy::Nearest);
+            cx.notify();
+            return;
+        }
+        let Some(total) = self.total else {
+            self.status = None;
+            self.error = Some("The number of rows is not known yet.".to_owned());
+            cx.notify();
+            return;
+        };
+        if row as u64 > total {
+            self.status = None;
+            self.error = Some(format!("The table has only {total} row(s)."));
+            cx.notify();
+            return;
+        }
+        if self.busy(cx) {
+            return;
+        }
+        if self.model.is_dirty() {
+            self.status = None;
+            self.error = Some("Submit or revert the changes before reading other rows.".to_owned());
+            cx.notify();
+            return;
+        }
+        let column = self.goto_column();
+        self.page = target_page;
+        self.load(cx);
+        if self.in_flight.is_some() {
+            self.pending_goto_row = Some(page_index);
+            self.pending_goto_column = Some(column);
+        }
+        cx.notify();
+    }
+
+    /// The column that Go to Row keeps on the selected cell: the current one while it is
+    /// drawn, and otherwise the first drawn column.
+    fn goto_column(&self) -> usize {
+        let visible = self.visible_columns();
+        self.selected
+            .map(|(_, column)| column)
+            .filter(|column| visible.contains(column))
+            .or_else(|| visible.first().copied())
+            .unwrap_or(0)
+    }
+
+    /// Opens the Go to Row window over the workspace.
+    fn show_goto_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let view = cx.entity();
+        let on_go: GoToRow = Arc::new(move |row, _window, cx| {
+            view.update(cx, |view, cx| view.go_to_row(row, cx));
+        });
+        let total = self.total;
+        let loaded = self.model.row_count();
+        workspace.update(cx, |workspace, cx| {
+            GoToRowModal::show(total, loaded, on_go, workspace, window, cx);
+        });
+    }
+
+    /// The columns the grid draws, in order. A turned grid draws every column.
+    fn visible_columns(&self) -> Vec<usize> {
+        if self.transpose {
+            return (0..self.columns.len()).collect();
+        }
+        (0..self.columns.len())
+            .filter(|column| !self.hidden_columns.contains(column))
+            .collect()
+    }
+
+    /// The width of a column of the result: the one the user dragged or fitted, or the
+    /// default width of a cell.
+    fn column_width(&self, column: usize) -> f32 {
+        self.column_widths
+            .get(&column)
+            .copied()
+            .unwrap_or(CELL_WIDTH)
+    }
+
+    /// Sets the width of `column`, within the limits of a column.
+    fn set_column_width(&mut self, column: usize, width: f32) {
+        self.column_widths
+            .insert(column, width.clamp(COLUMN_MIN_WIDTH, COLUMN_MAX_WIDTH));
+    }
+
+    /// The total width of the columns the grid draws, which is the width the rows scroll
+    /// across.
+    fn columns_width(&self) -> f32 {
+        self.visible_columns()
+            .into_iter()
+            .map(|column| self.column_width(column))
+            .sum()
+    }
+
+    /// The column the normal grid draws at the position `x` of its content, clamped to the
+    /// last one, and the width of that column.
+    fn column_at(&self, x: f32) -> (usize, f32) {
+        let mut left = 0.;
+        let mut last = None;
+        for column in self.visible_columns() {
+            let width = self.column_width(column);
+            if x < left + width {
+                return (column, width);
+            }
+            left += width;
+            last = Some((column, width));
+        }
+        last.unwrap_or((0, CELL_WIDTH))
+    }
+
+    /// Starts dragging the right edge of the header of `column` from `position`.
+    fn start_column_resize(
+        &mut self,
+        column: usize,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.transpose || self.hidden_columns.contains(&column) {
+            return;
+        }
+        self.end_drag();
+        self.column_resize = Some(ColumnResize {
+            column,
+            start_x: f32::from(position.x),
+            width: self.column_width(column),
+        });
+        cx.notify();
+    }
+
+    /// Moves the width of the column of the drag by the distance the pointer moved from
+    /// where the drag started.
+    fn drag_column_resize(&mut self, position: Point<Pixels>) {
+        let Some(resize) = self.column_resize else {
+            return;
+        };
+        let width = resize.width + (f32::from(position.x) - resize.start_x);
+        self.set_column_width(resize.column, width);
+    }
+
+    /// Ends the drag of a column edge.
+    fn end_column_resize(&mut self) {
+        self.column_resize = None;
+    }
+
+    /// Fits the width of `column` to its header and the loaded values: the longest text
+    /// of the header and the cells times the font size, plus their paddings, within the
+    /// limits of a column.
+    fn auto_fit_column(&mut self, column: usize, window: &Window, cx: &mut Context<Self>) {
+        if self.transpose || self.hidden_columns.contains(&column) {
+            return;
+        }
+        let Some(name) = self.columns.get(column).map(|found| found.name.clone()) else {
+            return;
+        };
+        let style = window.text_style();
+        let font_size = f32::from(style.font_size.to_pixels(window.rem_size()));
+        let text_width = |text: &str| {
+            let widest = text
+                .lines()
+                .map(|line| line.chars().count())
+                .max()
+                .unwrap_or(0);
+            widest as f32 * font_size * AUTO_FIT_CHAR_WIDTH
+        };
+        // The header holds its name and the sort icon, with the padding and the gap between
+        // them, and the handle strip at the right edge.
+        let mut needed = SPACE_S + SPACE_L + text_width(&name) + SPACE_S + ROW_HEIGHT;
+        for row in 0..self.model.row_count() {
+            if let Some(value) = self.model.row(row).and_then(|found| found.cell(column)) {
+                needed = needed.max(SPACE_S * 2. + text_width(&value.text()));
+            }
+        }
+        self.set_column_width(column, needed.round());
+        cx.notify();
+    }
+
+    /// Hides a column of the grid. The last column that is drawn stays.
+    fn hide_column(&mut self, column: usize, cx: &mut Context<Self>) {
+        if column >= self.columns.len() || self.visible_columns().len() <= 1 {
+            return;
+        }
+        if self.hidden_columns.insert(column) {
+            self.after_columns_changed(cx);
+        }
+    }
+
+    /// Draws a hidden column again.
+    fn show_column(&mut self, column: usize, cx: &mut Context<Self>) {
+        if self.hidden_columns.remove(&column) {
+            cx.notify();
+        }
+    }
+
+    /// Hides a drawn column or draws a hidden one, as the Columns menu asks.
+    fn toggle_column(&mut self, column: usize, cx: &mut Context<Self>) {
+        if self.hidden_columns.contains(&column) {
+            self.show_column(column, cx);
+        } else {
+            self.hide_column(column, cx);
+        }
+    }
+
+    /// Draws every column again.
+    fn show_all_columns(&mut self, cx: &mut Context<Self>) {
+        if !self.hidden_columns.is_empty() {
+            self.hidden_columns.clear();
+            cx.notify();
+        }
+    }
+
+    /// Keeps the caret on a column that is still drawn once a column is hidden, and turns a
+    /// selection that reached the hidden column into the caret cell.
+    fn after_columns_changed(&mut self, cx: &mut Context<Self>) {
+        let visible = self.visible_columns();
+        if visible.is_empty() {
+            self.hidden_columns.clear();
+            cx.notify();
+            return;
+        }
+        let last_row = self.model.row_count().saturating_sub(1);
+        let selected_hidden = self
+            .selected
+            .is_some_and(|(_, column)| self.hidden_columns.contains(&column));
+        let reaches_hidden = self.rects.iter().any(|span| {
+            (span.left..=span.right).any(|column| self.hidden_columns.contains(&column))
+        });
+        if selected_hidden || reaches_hidden {
+            let (row, column) = self.selected.unwrap_or((0, 0));
+            let column = if self.hidden_columns.contains(&column) {
+                visible
+                    .iter()
+                    .copied()
+                    .find(|shown| *shown > column)
+                    .unwrap_or(visible[0])
+            } else {
+                column
+            };
+            self.select_cell(row.min(last_row), column);
+        }
+        cx.notify();
+    }
+
+    /// Opens the Database tree on the table of this tab and puts the cursor on its row.
+    fn reveal_in_tree(&mut self, cx: &mut Context<Self>) {
+        let Some(panel) = self.panel.upgrade() else {
+            return;
+        };
+        let source = self.source.clone();
+        let database = self.database.clone();
+        let table = self.table.clone();
+        panel.update(cx, |panel, cx| {
+            panel.reveal_table(source, database, &table, cx)
+        });
+    }
+
+    /// The table, the column and the value the selected cell points at, when the column is
+    /// one half of a single-column foreign key. The row the key names is the one DataGrip
+    /// opens on `Go to Referenced Row`.
+    fn referenced_row_target(&self) -> Option<(String, String, Value)> {
+        let (row, column) = self.selected?;
+        let name = self.columns.get(column)?.name.clone();
+        let key = self.table.foreign_keys.iter().find(|key| {
+            key.columns.len() == 1
+                && key.columns[0].eq_ignore_ascii_case(&name)
+                && key.referenced_columns.len() == 1
+        })?;
+        let value = self.model.row(row)?.cell(column)?.clone();
+        if matches!(value, Value::Null) {
+            return None;
+        }
+        Some((
+            key.referenced_table.clone(),
+            key.referenced_columns[0].clone(),
+            value,
+        ))
+    }
+
+    /// Opens the row the selected cell points at: the table of the foreign key, filtered by
+    /// the value of the cell, as DataGrip does on `Go to Referenced Row`.
+    fn go_to_referenced_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((table, target_column, value)) = self.referenced_row_target() else {
+            self.status = Some("The cell holds no reference to a row of another table.".to_owned());
+            cx.notify();
+            return;
+        };
+        let condition = where_condition(self.dialect, &target_column, &value);
+        let source = self.source.clone();
+        let database = self.database.clone();
+        let schema = self.table.schema.clone();
+        let Some(panel) = self.panel.upgrade() else {
+            return;
+        };
+        panel.update(cx, |panel, cx| {
+            panel.open_data_where(source, database, schema, table, condition, window, cx)
+        });
+    }
+
+    /// The tables whose foreign key points at the selected cell, when the cell holds a value
+    /// and the column is a key of its table.
+    fn referencing_candidates(&self, cx: &App) -> Vec<database::ReferencingTable> {
+        let Some((row, column)) = self.selected else {
+            return Vec::new();
+        };
+        if self.transpose {
+            return Vec::new();
+        }
+        let Some(name) = self.columns.get(column).map(|column| column.name.clone()) else {
+            return Vec::new();
+        };
+        let Some(value) = self.model.row(row).and_then(|row| row.cell(column)) else {
+            return Vec::new();
+        };
+        if matches!(value, Value::Null) {
+            return Vec::new();
+        }
+        let Some(panel) = self.panel.upgrade() else {
+            return Vec::new();
+        };
+        panel.read_with(cx, |panel, _| {
+            panel.referencing_tables_for(
+                &self.source,
+                self.database.as_deref(),
+                &self.table.name,
+                &name,
+            )
+        })
+    }
+
+    /// Opens the rows that reference the selected cell: the only table that references it
+    /// opens with the condition of its key in the filter field, and several tables ask which
+    /// one in the Referencing Rows window, as DataGrip keeps `Find Referencing Rows`.
+    fn find_referencing_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((row, column)) = self.selected else {
+            return;
+        };
+        if self.transpose {
+            return;
+        }
+        let Some(name) = self.columns.get(column).map(|column| column.name.clone()) else {
+            return;
+        };
+        let Some(value) = self
+            .model
+            .row(row)
+            .and_then(|row| row.cell(column))
+            .cloned()
+        else {
+            return;
+        };
+        if matches!(value, Value::Null) {
+            self.status = Some("A NULL value references no row.".to_owned());
+            cx.notify();
+            return;
+        }
+        let Some(panel) = self.panel.upgrade() else {
+            return;
+        };
+        let source = self.source.clone();
+        let database = self.database.clone();
+        let table = self.table.name.clone();
+        let candidates = panel.read_with(cx, |panel, _| {
+            panel.referencing_tables_for(&source, database.as_deref(), &table, &name)
+        });
+        if candidates.is_empty() {
+            self.status = Some(format!("No table references {table}.{name}."));
+            cx.notify();
+            return;
+        }
+        if candidates.len() == 1 {
+            let candidate = candidates[0].clone();
+            let condition = where_condition(self.dialect, &candidate.column, &value);
+            panel.update(cx, |panel, cx| {
+                panel.open_data_where(
+                    source,
+                    database,
+                    candidate.schema,
+                    candidate.table,
+                    condition,
+                    window,
+                    cx,
+                )
+            });
+            return;
+        }
+        panel.update(cx, |panel, cx| {
+            panel.show_referencing_rows(source, database, candidates, value, cx)
+        });
+    }
+
     fn delete_row(&mut self, cx: &mut Context<Self>) {
         if self.busy(cx) {
             return;
@@ -1451,17 +1964,29 @@ impl DatabaseDataView {
     }
 
     /// The pointer moved in the window during a drag. A drag ends once no button is held,
-    /// and otherwise the pointer is kept for the scroll at the edges of the rows.
+    /// and otherwise the pointer is kept for the scroll at the edges of the rows. A drag of a
+    /// column edge takes the width from the pointer as well.
     fn drag_pointer(&mut self, position: Point<Pixels>, held: bool, cx: &mut Context<Self>) {
-        if self.drag.is_none() {
-            return;
+        let mut changed = false;
+        if self.drag.is_some() {
+            if held {
+                self.pointer = Some(position);
+            } else {
+                self.end_drag();
+            }
+            changed = true;
         }
-        if held {
-            self.pointer = Some(position);
-        } else {
-            self.end_drag();
+        if self.column_resize.is_some() {
+            if held {
+                self.drag_column_resize(position);
+            } else {
+                self.end_column_resize();
+            }
+            changed = true;
         }
-        cx.notify();
+        if changed {
+            cx.notify();
+        }
     }
 
     /// The drag ends with the release of the left button.
@@ -1507,13 +2032,19 @@ impl DatabaseDataView {
             .flatten();
         let horizontal = (drag.pick != Pick::Rows)
             .then(|| {
+                let content_x = if pointer_x < left {
+                    -f32::from(offset.x)
+                } else {
+                    right - left - gutter - f32::from(offset.x)
+                };
+                let (_, unit) = self.column_at(content_x.max(0.));
                 edge_step(
                     f32::from(offset.x),
                     f32::from(max.x),
                     pointer_x,
                     left,
                     right,
-                    CELL_WIDTH,
+                    unit,
                 )
             })
             .flatten();
@@ -1535,10 +2066,12 @@ impl DatabaseDataView {
             row = row.min(rows - 1);
         }
         if horizontal.is_some() {
-            let first = (-next_x / CELL_WIDTH).floor().max(0.) as usize;
-            let last = ((right - left - next_x) / CELL_WIDTH).ceil().max(1.) as usize - 1;
-            column = if pointer_x < left { first } else { last };
-            column = column.min(columns - 1);
+            let content_x = if pointer_x < left {
+                -next_x
+            } else {
+                (right - left - gutter - next_x).max(0.)
+            };
+            column = self.column_at(content_x.max(0.)).0.min(columns - 1);
         }
         self.extend_drag((row, column));
     }
@@ -1659,8 +2192,14 @@ impl DatabaseDataView {
     /// Opens the menu of the formats that Copy As writes.
     fn copy_menu(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let view = cx.entity();
-        let (csv, tsv, json, insert, markdown) =
-            (view.clone(), view.clone(), view.clone(), view.clone(), view);
+        let (csv, tsv, json, insert, markdown, html) = (
+            view.clone(),
+            view.clone(),
+            view.clone(),
+            view.clone(),
+            view.clone(),
+            view,
+        );
         let entries = vec![
             MenuEntry::new(ExportFormat::Csv.title(), move |_, cx| {
                 csv.update(cx, |view, cx| view.copy_as(ExportFormat::Csv, cx));
@@ -1676,6 +2215,9 @@ impl DatabaseDataView {
             }),
             MenuEntry::new(ExportFormat::Markdown.title(), move |_, cx| {
                 markdown.update(cx, |view, cx| view.copy_as(ExportFormat::Markdown, cx));
+            }),
+            MenuEntry::new(ExportFormat::Html.title(), move |_, cx| {
+                html.update(cx, |view, cx| view.copy_as(ExportFormat::Html, cx));
             }),
         ];
         let Some(workspace) = self.workspace.upgrade() else {
@@ -1799,11 +2341,26 @@ impl DatabaseDataView {
             return;
         }
         let Some((row, column)) = self.selected else {
-            self.select_cell(0, 0);
+            self.select_cell(0, self.visible_columns().first().copied().unwrap_or(0));
             return;
         };
         let row = (row as isize + row_delta).clamp(0, rows as isize - 1) as usize;
-        let column = (column as isize + column_delta).clamp(0, columns as isize - 1) as usize;
+        let column = if column_delta == 0 {
+            column
+        } else {
+            let visible = self.visible_columns();
+            if visible.is_empty() {
+                column
+            } else {
+                let at = visible
+                    .iter()
+                    .position(|shown| *shown == column)
+                    .unwrap_or(0);
+                let next =
+                    (at as isize + column_delta).clamp(0, visible.len() as isize - 1) as usize;
+                visible[next]
+            }
+        };
         if !extend || self.anchor.is_none() {
             self.anchor = Some((row, column));
         }
@@ -1814,7 +2371,7 @@ impl DatabaseDataView {
         self.scroll.scroll_to_item(row, ScrollStrategy::Nearest);
     }
 
-    fn key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+    fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let stroke = &event.keystroke;
         let key = stroke.key.as_str();
         let ctrl = stroke.modifiers.control || stroke.modifiers.platform;
@@ -1899,6 +2456,7 @@ impl DatabaseDataView {
                 cx.notify();
             }
             ("f5", _, _) | ("r", true, false) => self.load(cx),
+            ("g", true, false) => self.show_goto_row(window, cx),
             ("enter", true, _) => self.submit(false, cx),
             ("insert", false, true) => self.add_row(cx),
             ("d", true, false) => self.clone_row(cx),
@@ -1955,6 +2513,38 @@ impl DatabaseDataView {
             )
             .debug_selector(|| "database-data-refresh".to_owned())
             .on_click(cx.listener(|this, _, _, cx| this.load(cx))),
+        );
+        bar = bar.child(
+            icon_button(
+                "database-data-reveal",
+                "general/locate",
+                "Select in Database Tree",
+                None,
+                theme,
+            )
+            .debug_selector(|| "database-data-reveal".to_owned())
+            .on_click(cx.listener(|this, _, _, cx| this.reveal_in_tree(cx))),
+        );
+        bar = bar.child(
+            icon_button(
+                "database-data-goto-row",
+                "general/search",
+                "Go to Row…",
+                Some(
+                    keymap::shortcut_label(
+                        if cfg!(target_os = "macos") {
+                            "cmd-g"
+                        } else {
+                            "ctrl-g"
+                        },
+                        keymap::platform(),
+                    )
+                    .into(),
+                ),
+                theme,
+            )
+            .debug_selector(|| "database-data-goto-row".to_owned())
+            .on_click(cx.listener(|this, _, window, cx| this.show_goto_row(window, cx))),
         );
         bar = bar.child(
             icon_button(
@@ -2243,9 +2833,14 @@ impl DatabaseDataView {
         let json = view.clone();
         let insert = view.clone();
         let markdown = view.clone();
+        let html = view.clone();
         let null = view.clone();
         let clone = view.clone();
         let filter = view.clone();
+        let go = view.clone();
+        let referenced = self.referenced_row_target().is_some();
+        let find_referencing = view.clone();
+        let referencing = !self.referencing_candidates(cx).is_empty();
         let condition = (!self.transpose)
             .then(|| self.selected_condition())
             .flatten();
@@ -2269,7 +2864,18 @@ impl DatabaseDataView {
             MenuEntry::new("Copy as Markdown", move |_, cx| {
                 markdown.update(cx, |view, cx| view.copy_as(ExportFormat::Markdown, cx));
             }),
+            MenuEntry::new("Copy as HTML", move |_, cx| {
+                html.update(cx, |view, cx| view.copy_as(ExportFormat::Html, cx));
+            }),
         ];
+        let goto_row = view.clone();
+        entries.push(MenuEntry::separator());
+        entries.push(
+            MenuEntry::new("Go to Row…", move |window, cx| {
+                goto_row.update(cx, |view, cx| view.show_goto_row(window, cx));
+            })
+            .shortcut("Ctrl+G"),
+        );
         if !self.is_read_only() {
             entries.push(MenuEntry::separator());
             entries.push(
@@ -2287,6 +2893,20 @@ impl DatabaseDataView {
                 );
             }
         }
+        if referenced {
+            entries.push(MenuEntry::separator());
+            entries.push(MenuEntry::new("Go to Referenced Row", move |window, cx| {
+                go.update(cx, |view, cx| view.go_to_referenced_row(window, cx));
+            }));
+        }
+        if referencing {
+            entries.push(MenuEntry::new(
+                "Find Referencing Rows",
+                move |window, cx| {
+                    find_referencing.update(cx, |view, cx| view.find_referencing_rows(window, cx));
+                },
+            ));
+        }
         if let Some(condition) = condition {
             entries.push(
                 MenuEntry::new("Filter by Value", move |_, cx| {
@@ -2294,6 +2914,28 @@ impl DatabaseDataView {
                 })
                 .shortcut("Ctrl+Shift+F"),
             );
+        }
+        if !self.transpose && !self.columns.is_empty() {
+            let mut column_entries: Vec<MenuEntry> = Vec::new();
+            for (index, column) in self.columns.iter().enumerate() {
+                let toggle = view.clone();
+                let mut entry = MenuEntry::new(column.name.clone(), move |_, cx| {
+                    toggle.update(cx, |view, cx| view.toggle_column(index, cx));
+                });
+                if !self.hidden_columns.contains(&index) {
+                    entry = entry.icon("general/check");
+                }
+                column_entries.push(entry);
+            }
+            if !self.hidden_columns.is_empty() {
+                column_entries.push(MenuEntry::separator());
+                let show_all = view.clone();
+                column_entries.push(MenuEntry::new("Show All Columns", move |_, cx| {
+                    show_all.update(cx, |view, cx| view.show_all_columns(cx));
+                }));
+            }
+            entries.push(MenuEntry::separator());
+            entries.push(MenuEntry::submenu("Columns", column_entries));
         }
         // The statistics of the column under the pointer, over the rows the page holds.
         if let Some(column) = self.selected.map(|(_, column)| column)
@@ -2318,7 +2960,7 @@ impl DatabaseDataView {
         };
         let view = cx.entity();
         let (ascending, descending) = (view.clone(), view.clone());
-        let (up_name, down_name) = (name.clone(), name);
+        let (up_name, down_name) = (name.clone(), name.clone());
         let mut entries = vec![
             MenuEntry::new("Sort Ascending", move |_, cx| {
                 ascending.update(cx, |view, cx| view.sort_by(up_name.clone(), true, cx));
@@ -2327,9 +2969,47 @@ impl DatabaseDataView {
                 descending.update(cx, |view, cx| view.sort_by(down_name.clone(), false, cx));
             }),
         ];
+        // The add entries only make sense when another column already leads the sort.
+        if self.sorts.iter().any(|(sorted, _)| sorted != &name) {
+            let add_ascending = view.clone();
+            let add_up_name = name.clone();
+            entries.push(MenuEntry::new("Add Sort Ascending", move |_, cx| {
+                add_ascending.update(cx, |view, cx| {
+                    view.add_sort_by(add_up_name.clone(), true, cx)
+                });
+            }));
+            let add_descending = view.clone();
+            let add_down_name = name.clone();
+            entries.push(MenuEntry::new("Add Sort Descending", move |_, cx| {
+                add_descending.update(cx, |view, cx| {
+                    view.add_sort_by(add_down_name.clone(), false, cx)
+                });
+            }));
+        }
+        if !self.sorts.is_empty() {
+            let clear = view.clone();
+            entries.push(MenuEntry::new("Clear Sort", move |_, cx| {
+                clear.update(cx, |view, cx| view.clear_sort(cx));
+            }));
+        }
         if let Some(entry) = self.statistics_entry(column, cx) {
             entries.push(MenuEntry::separator());
             entries.push(entry);
+        }
+        if !self.transpose && !self.columns.is_empty() {
+            entries.push(MenuEntry::separator());
+            if self.visible_columns().len() > 1 && !self.hidden_columns.contains(&column) {
+                let hide = view.clone();
+                entries.push(MenuEntry::new("Hide Column", move |_, cx| {
+                    hide.update(cx, |view, cx| view.hide_column(column, cx));
+                }));
+            }
+            if !self.hidden_columns.is_empty() {
+                let show_all = view.clone();
+                entries.push(MenuEntry::new("Show All Columns", move |_, cx| {
+                    show_all.update(cx, |view, cx| view.show_all_columns(cx));
+                }));
+            }
         }
         let Some(workspace) = self.workspace.upgrade() else {
             return;
@@ -2378,21 +3058,55 @@ impl DatabaseDataView {
         }))
     }
 
-    /// The sort icon of a column: ascending, then descending, then no sort, and the rows
-    /// are read again in that order.
+    /// The sort icon of a column: ascending, then descending, then no sort of this column
+    /// alone, and the rows are read again in that order. It drops every secondary key.
     fn cycle_sort(&mut self, column: &str, cx: &mut Context<Self>) {
-        self.sort = match &self.sort {
-            Some((sorted, true)) if sorted.as_str() == column => Some((column.to_owned(), false)),
-            Some((sorted, false)) if sorted.as_str() == column => None,
-            _ => Some((column.to_owned(), true)),
+        self.sorts = match self.sorts.as_slice() {
+            [(sorted, true)] if sorted.as_str() == column => vec![(column.to_owned(), false)],
+            [(sorted, false)] if sorted.as_str() == column => Vec::new(),
+            _ => vec![(column.to_owned(), true)],
         };
         self.page = 0;
         self.load(cx);
     }
 
-    /// Sorts the rows by `column` in the order asked for, from the menu of a header.
+    /// Sorts the rows by `column` alone in the order asked for, from the menu of a header.
     fn sort_by(&mut self, column: String, ascending: bool, cx: &mut Context<Self>) {
-        self.sort = Some((column, ascending));
+        self.sorts = vec![(column, ascending)];
+        self.page = 0;
+        self.load(cx);
+    }
+
+    /// Adds `column` as the last sort key, or turns its direction over when it is already
+    /// sorted, and reads the first page again.
+    fn add_sort(&mut self, column: &str, cx: &mut Context<Self>) {
+        if let Some(key) = self.sorts.iter_mut().find(|(sorted, _)| sorted == column) {
+            key.1 = !key.1;
+        } else {
+            self.sorts.push((column.to_owned(), true));
+        }
+        self.page = 0;
+        self.load(cx);
+    }
+
+    /// Adds `column` to the sort with the direction asked for, or sets that direction when
+    /// the column is already sorted.
+    fn add_sort_by(&mut self, column: String, ascending: bool, cx: &mut Context<Self>) {
+        if let Some(key) = self.sorts.iter_mut().find(|(sorted, _)| sorted == &column) {
+            key.1 = ascending;
+        } else {
+            self.sorts.push((column, ascending));
+        }
+        self.page = 0;
+        self.load(cx);
+    }
+
+    /// Drops every sort key and reads the first page in the order of the table.
+    fn clear_sort(&mut self, cx: &mut Context<Self>) {
+        if self.sorts.is_empty() {
+            return;
+        }
+        self.sorts.clear();
         self.page = 0;
         self.load(cx);
     }
@@ -2745,17 +3459,21 @@ impl DatabaseDataView {
         }
         let hover = theme.hover;
         let mut cells = div().relative().left(px(shift)).flex().h_full();
-        for (index, column) in self.columns.iter().enumerate() {
+        for index in self.visible_columns() {
+            let Some(column) = self.columns.get(index) else {
+                continue;
+            };
             let name = column.name.clone();
-            let sorted = self
-                .sort
-                .as_ref()
-                .filter(|(sorted, _)| sorted == &name)
-                .map(|(_, ascending)| *ascending);
+            let width = self.column_width(index);
+            let key = self
+                .sorts
+                .iter()
+                .position(|(sorted, _)| sorted == &name)
+                .map(|position| (position, self.sorts[position].1));
             // The icon shows the current order; the tooltip names the order of the next click.
-            let (icon_name, label) = match sorted {
-                Some(true) => ("general/arrowUp", "Sort Descending"),
-                Some(false) => ("general/arrowDown", "No Sorting"),
+            let (icon_name, label) = match key {
+                Some((_, true)) => ("general/arrowUp", "Sort Descending"),
+                Some((_, false)) => ("general/arrowDown", "No Sorting"),
                 None => ("general/chevronDown", "Sort Ascending"),
             };
             let picked = self.taken(Pick::Columns, (0, index));
@@ -2765,23 +3483,50 @@ impl DatabaseDataView {
                 .id(("database-data-sort", index))
                 .debug_selector(move || format!("database-data-sort-{index}"))
                 .flex_none()
-                .size(px(ROW_HEIGHT))
+                .min_w(px(ROW_HEIGHT))
+                .h(px(ROW_HEIGHT))
                 .flex()
                 .items_center()
                 .justify_center()
                 .rounded(px(CONTROL_RADIUS))
                 .cursor_pointer()
                 .hover(move |style| style.bg(hover))
-                .when(sorted.is_none(), |this| {
+                .when(key.is_none(), |this| {
                     this.invisible()
                         .group_hover(HEADER_GROUP, |style| style.visible())
                 })
                 .tooltip(move |_, cx| tooltip(label, None, cx))
                 .tooltip_show_delay(TOOLTIP_CREATE_DELAY)
-                .on_click(cx.listener(move |this, _, _, cx| this.cycle_sort(&sort_name, cx)))
-                .child(icon_sized(icon_name, ICON, theme));
+                .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    if event.modifiers().shift {
+                        this.add_sort(&sort_name, cx);
+                    } else {
+                        this.cycle_sort(&sort_name, cx);
+                    }
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(SPACE_XS))
+                        .child(icon_sized(icon_name, ICON, theme))
+                        .when_some(
+                            key.filter(|(position, _)| *position > 0),
+                            |this, (position, _)| {
+                                this.child(
+                                    div()
+                                        .text_size(px(TEXT_SMALL))
+                                        .text_color(theme.text_muted)
+                                        .child((position + 1).to_string()),
+                                )
+                            },
+                        ),
+                );
             // The name takes the presses of the header, so a press on the icon does not select
-            // the column; the cell takes the moves of a drag across the header.
+            // the column; the cell takes the moves of a drag across the header. Shift adds the
+            // column to the sort, except while it extends a selection of columns that is
+            // already drawn from the header.
+            let title_name = name.clone();
             let title = div()
                 .flex_1()
                 .min_w_0()
@@ -2793,18 +3538,49 @@ impl DatabaseDataView {
                     MouseButton::Left,
                     cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                         window.focus(&this.focus, cx);
-                        this.press(Pick::Columns, 0, index, &event.modifiers, cx);
+                        let extends_columns =
+                            this.rects.iter().any(|span| span.pick == Pick::Columns);
+                        if event.modifiers.shift && !extends_columns {
+                            this.add_sort(&title_name, cx);
+                        } else {
+                            this.press(Pick::Columns, 0, index, &event.modifiers, cx);
+                        }
                     }),
                 );
+            let resize = div()
+                .id(("database-data-column-resize", index))
+                .debug_selector(move || format!("database-data-column-resize-{index}"))
+                .absolute()
+                .top_0()
+                .right_0()
+                .h_full()
+                .w(px(RESIZE_HANDLE_WIDTH))
+                .occlude()
+                .cursor_col_resize()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        window.focus(&this.focus, cx);
+                        this.start_column_resize(index, event.position, cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    if event.click_count() >= 2 {
+                        this.auto_fit_column(index, window, cx);
+                    }
+                }));
             cells = cells.child(
                 div()
                     .id(("database-data-head", index))
                     .debug_selector(move || format!("database-data-head-{index}"))
                     .group(HEADER_GROUP)
-                    .w(px(CELL_WIDTH))
+                    .relative()
+                    .w(px(width))
                     .flex_none()
                     .h_full()
-                    .px(px(SPACE_S))
+                    .pl(px(SPACE_S))
+                    .pr(px(SPACE_L))
                     .flex()
                     .items_center()
                     .gap(px(SPACE_S))
@@ -2828,7 +3604,8 @@ impl DatabaseDataView {
                         }),
                     )
                     .child(title)
-                    .child(sort),
+                    .child(sort)
+                    .child(resize),
             );
         }
         let corner = div()
@@ -2959,6 +3736,12 @@ impl DatabaseDataView {
             return self.transposed_rows(range, theme, shift, cx);
         }
         let columns = self.model.columns().len();
+        let visible = self.visible_columns();
+        let total_columns = self.columns.len().max(columns);
+        let visible_width: f32 = visible
+            .iter()
+            .map(|&column| self.column_width(column))
+            .sum();
         let mut rows = Vec::new();
         for index in range {
             let Some(row) = self.model.row(index) else {
@@ -2976,7 +3759,7 @@ impl DatabaseDataView {
                 .relative()
                 .flex()
                 .flex_none()
-                .w(px(gutter + CELL_WIDTH * columns as f32))
+                .w(px(gutter + visible_width))
                 .h(px(DATA_ROW_HEIGHT))
                 .when(index % 2 == 1, |this| this.bg(theme.hover.opacity(0.3)))
                 .when(kind == RowKind::New, |this| {
@@ -3040,8 +3823,9 @@ impl DatabaseDataView {
                 .flex()
                 .flex_none()
                 .h_full()
-                .w(px(CELL_WIDTH * columns as f32));
-            for column in 0..columns {
+                .w(px(visible_width));
+            for &column in &visible {
+                let width = self.column_width(column);
                 let value = row.cell(column).cloned();
                 let edited = row.is_edited(column);
                 let selected = self
@@ -3057,10 +3841,10 @@ impl DatabaseDataView {
                     _ => String::new(),
                 };
                 let mut cell = div()
-                    .id(("database-data-cell", index * columns + column))
+                    .id(("database-data-cell", index * total_columns + column))
                     .debug_selector(move || format!("database-data-cell-{index}-{column}"))
                     .relative()
-                    .w(px(CELL_WIDTH))
+                    .w(px(width))
                     .flex_none()
                     .h_full()
                     .px(px(SPACE_S))
@@ -3142,7 +3926,10 @@ impl DatabaseDataView {
                             cx.notify();
                         }),
                     );
-                if error.as_ref().is_some_and(|_| column == 0) {
+                if error
+                    .as_ref()
+                    .is_some_and(|_| visible.first().copied() == Some(column))
+                {
                     cell = cell.child(
                         div()
                             .id(("database-data-row-error", index))
@@ -3164,7 +3951,7 @@ impl DatabaseDataView {
                     .flex_none()
                     .relative()
                     .left(px(-shift))
-                    .w(px(CELL_WIDTH * columns as f32))
+                    .w(px(visible_width))
                     .h_full()
                     .overflow_hidden()
                     .child(cells_row),
@@ -3286,12 +4073,14 @@ impl Render for DatabaseDataView {
         let question = self.question_band(&theme, cx);
         let status = self.status_line(&theme);
         let header = self.header(&theme, gutter, shift, cx);
-        let (count, columns) = if self.transpose {
-            (self.model.columns().len(), self.model.row_count() + 1)
+        let (count, width) = if self.transpose {
+            (
+                self.model.columns().len(),
+                gutter + CELL_WIDTH * (self.model.row_count() + 1) as f32,
+            )
         } else {
-            (self.model.row_count(), self.columns.len())
+            (self.model.row_count(), gutter + self.columns_width())
         };
-        let width = gutter + CELL_WIDTH * columns as f32;
         let view = cx.entity();
         let grid = div()
             .flex()
@@ -3350,7 +4139,7 @@ impl Render for DatabaseDataView {
             .debug_selector(|| "database-data-tab".to_owned())
             .key_context("Database Data")
             .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, event, _, cx| this.key(event, cx)))
+            .on_key_down(cx.listener(|this, event, window, cx| this.key(event, window, cx)))
             .relative()
             .flex()
             .flex_col()
@@ -3381,7 +4170,10 @@ impl Render for DatabaseDataView {
                         window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
                             if phase == DispatchPhase::Capture && event.button == MouseButton::Left
                             {
-                                released.update(cx, |this, _| this.end_drag());
+                                released.update(cx, |this, _| {
+                                    this.end_drag();
+                                    this.end_column_resize();
+                                });
                             }
                         });
                     },

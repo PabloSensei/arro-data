@@ -10,19 +10,22 @@
 use std::sync::Arc;
 
 use database::{ExecutionScope, ExecutionScopeKind};
+use ui_kit::base::InteractiveElementExt;
 use ui_kit::metrics::*;
 use ui_kit::prelude::*;
 use ui_kit::*;
 use workspace::Workspace;
 
 /// The width of the window.
-const WIDTH: f32 = 720.;
+const WIDTH: f32 = 760.;
 /// The height of the list of the candidates.
-const LIST_HEIGHT: f32 = 260.;
+const LIST_HEIGHT: f32 = 220.;
 /// The height of the SQL of the chosen candidate under the list.
-const PREVIEW_HEIGHT: f32 = 96.;
-/// The height of the badge of the kind of a row.
-const BADGE_HEIGHT: f32 = 18.;
+const PREVIEW_HEIGHT: f32 = 150.;
+/// The height of a row: the name of the part over its first line of SQL.
+const CANDIDATE_ROW_HEIGHT: f32 = 52.;
+/// The square of the dot that marks the kind of a row.
+const KIND_DOT: f32 = 8.;
 
 /// What the window does with the chosen part: runs it.
 pub(crate) type ChooseScope = Arc<dyn Fn(ExecutionScope, &mut Window, &mut App) + Send + Sync>;
@@ -34,6 +37,8 @@ pub struct StatementChooserModal {
     /// The focus the window had when the dialog opened.
     return_focus: Option<FocusHandle>,
     candidates: Vec<ExecutionScope>,
+    /// The text of the console the candidates come from, for the line numbers of a row.
+    console: String,
     /// The row Enter runs, while the candidates hold it.
     selected: usize,
     on_choose: ChooseScope,
@@ -42,9 +47,11 @@ pub struct StatementChooserModal {
 }
 
 impl StatementChooserModal {
-    /// Opens the window over the workspace with the candidates the console offered.
+    /// Opens the window over the workspace with the candidates the console offered and the
+    /// text they were read from.
     pub(crate) fn show(
         candidates: Vec<ExecutionScope>,
+        console: String,
         on_choose: ChooseScope,
         workspace: &mut Workspace,
         window: &mut Window,
@@ -57,6 +64,7 @@ impl StatementChooserModal {
             focus: cx.focus_handle(),
             return_focus,
             candidates,
+            console,
             selected: 0,
             on_choose,
             scroll: ScrollHandle::new(),
@@ -125,7 +133,8 @@ impl StatementChooserModal {
         }
     }
 
-    /// The list of the candidates, the statement under the caret first.
+    /// The list of the candidates, the statement under the caret first: the name of the part,
+    /// its first line of SQL and the lines of the console it covers.
     fn list(
         &mut self,
         theme: &Theme,
@@ -138,33 +147,52 @@ impl StatementChooserModal {
             let chosen = index == self.selected;
             let label = candidate.label.clone();
             let preview = candidate.preview.clone();
-            let detail = detail_of(candidate);
+            let detail = detail_of(candidate, &self.console);
+            let accent = kind_color(candidate.kind, theme);
             let row = div()
                 .id(("database-chooser-row", index))
                 .debug_selector(move || format!("database-chooser-row-{index}"))
                 .flex()
                 .items_center()
-                .gap(px(SPACE_M))
-                .h(px(ROW_HEIGHT + SPACE_M))
+                .gap(px(SPACE_L))
+                .h(px(CANDIDATE_ROW_HEIGHT))
                 .px(px(SPACE_M))
                 .when(chosen, |row| row.bg(theme.selection_inactive))
                 .when(!chosen, move |row| row.hover(move |style| style.bg(hover)))
                 .on_click(cx.listener(move |this, _, _, cx| this.choose(index, cx)))
-                .child(kind_badge(candidate, theme))
+                .on_double_click(cx.listener(move |this, _, window, cx| {
+                    this.choose(index, cx);
+                    this.execute(window, cx);
+                }))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(KIND_DOT))
+                        .h(px(KIND_DOT))
+                        .rounded(px(KIND_DOT / 2.))
+                        .bg(accent),
+                )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .flex()
                         .flex_col()
+                        .gap(px(2.))
                         .justify_center()
-                        .child(div().truncate().child(label))
                         .child(
                             div()
+                                .truncate()
+                                .text_size(px(UI_SIZE))
+                                .text_color(theme.text)
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .truncate()
                                 .font_family(MONO_FONT)
                                 .text_size(px(TEXT_SMALL))
-                                .text_color(theme.text_secondary)
-                                .truncate()
+                                .text_color(theme.text_muted)
                                 .child(preview),
                         ),
                 )
@@ -207,7 +235,8 @@ impl StatementChooserModal {
         .border_color(theme.border)
     }
 
-    /// The SQL of the chosen candidate under the list, while it says more than its row.
+    /// The SQL of the chosen candidate under the list: the whole fragment that runs, and the
+    /// line where it stands.
     fn preview_box(
         &mut self,
         theme: &Theme,
@@ -215,17 +244,21 @@ impl StatementChooserModal {
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let chosen = self.candidates.get(self.selected);
-        let differs = chosen.is_some_and(|candidate| candidate.sql != candidate.preview);
-        let body = match chosen {
-            Some(candidate) if differs => div()
-                .font_family(MONO_FONT)
-                .text_size(px(TEXT_SMALL))
-                .text_color(theme.text)
-                .child(candidate.sql.clone()),
-            _ => div()
-                .text_size(px(TEXT_SMALL))
-                .text_color(theme.text_muted)
-                .child("The whole fragment is on its row above."),
+        let (header, body) = match chosen {
+            Some(candidate) => (
+                format!(
+                    "Will run · {} · {} {}",
+                    detail_of(candidate, &self.console),
+                    candidate.statement_count,
+                    if candidate.statement_count == 1 {
+                        "statement"
+                    } else {
+                        "statements"
+                    },
+                ),
+                candidate.sql.clone(),
+            ),
+            None => ("Nothing to run".to_owned(), String::new()),
         };
         scrollable(
             "database-chooser-preview",
@@ -234,10 +267,23 @@ impl StatementChooserModal {
                 .id("database-chooser-preview-text")
                 .flex()
                 .flex_col()
+                .gap(px(SPACE_S))
                 .overflow_y_scroll()
                 .track_scroll(&self.preview_scroll)
                 .p(px(SPACE_M))
-                .child(body),
+                .child(
+                    div()
+                        .text_size(px(TEXT_SMALL))
+                        .text_color(theme.text_secondary)
+                        .child(header),
+                )
+                .child(
+                    div()
+                        .font_family(MONO_FONT)
+                        .text_size(px(TEXT_SMALL))
+                        .text_color(theme.text)
+                        .child(body),
+                ),
             theme,
             window,
             cx,
@@ -245,6 +291,8 @@ impl StatementChooserModal {
         .flex_none()
         .h(px(PREVIEW_HEIGHT))
         .rounded(px(CONTROL_RADIUS))
+        .border_1()
+        .border_color(theme.border)
         .bg(theme.hover)
     }
 }
@@ -310,8 +358,11 @@ impl Render for StatementChooserModal {
             .gap(px(DIALOG_GAP))
             .child(
                 div()
+                    .text_size(px(TEXT_SMALL))
                     .text_color(theme.text_secondary)
-                    .child("Pick the SQL fragment or run the whole console."),
+                    .child(
+                        "Ctrl+Enter runs the highlighted fragment. The rest of the console is not executed.",
+                    ),
             )
             .child(self.list(&theme, window, cx))
             .child(self.preview_box(&theme, window, cx))
@@ -341,7 +392,7 @@ impl Render for StatementChooserModal {
 
 /// Where the window stands in the window of the application: in the middle, with the height
 /// this kind of window usually takes, so the first frame is close to its place.
-fn place(window: &Window, width: f32, height: f32) -> DialogPlace {
+pub(crate) fn place(window: &Window, width: f32, height: f32) -> DialogPlace {
     let viewport = window.viewport_size();
     let (view_width, view_height) = (f32::from(viewport.width), f32::from(viewport.height));
     let width = width.min(view_width - 2. * DIALOG_PADDING);
@@ -353,36 +404,82 @@ fn place(window: &Window, width: f32, height: f32) -> DialogPlace {
     }
 }
 
-/// The badge of the kind of a row: what the candidate is, and for the script how many
-/// statements it runs.
-fn kind_badge(candidate: &ExecutionScope, theme: &Theme) -> Div {
-    let (text, color) = match candidate.kind {
-        ExecutionScopeKind::Statement => ("Statement".to_owned(), theme.accent),
-        ExecutionScopeKind::Subquery => ("Subquery".to_owned(), theme.info),
-        ExecutionScopeKind::Script => (
-            format!("All ({})", candidate.statement_count),
-            theme.text_secondary,
-        ),
-    };
-    div()
-        .flex_none()
-        .h(px(BADGE_HEIGHT))
-        .px(px(SPACE_M))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(CONTROL_RADIUS))
-        .bg(theme.hover)
-        .text_size(px(TEXT_SMALL))
-        .text_color(color)
-        .child(text)
+/// The color of the dot that marks the kind of a row.
+fn kind_color(kind: ExecutionScopeKind, theme: &Theme) -> Hsla {
+    match kind {
+        ExecutionScopeKind::Statement => theme.accent,
+        ExecutionScopeKind::Subquery => theme.info,
+        ExecutionScopeKind::Script => theme.text_secondary,
+    }
 }
 
-/// The hint at the right of a row: how many statements it runs, or the byte range of it in
-/// the console.
-fn detail_of(candidate: &ExecutionScope) -> String {
-    match candidate.kind {
-        ExecutionScopeKind::Script => format!("{} statements", candidate.statement_count),
-        _ => format!("bytes {}-{}", candidate.start_byte, candidate.end_byte),
+/// The hint at the right of a row: the lines of the console the candidate covers.
+fn detail_of(candidate: &ExecutionScope, console: &str) -> String {
+    let first = line_at(console, candidate.start_byte);
+    let last = line_at(
+        console,
+        candidate
+            .end_byte
+            .saturating_sub(1)
+            .max(candidate.start_byte),
+    );
+    if first == last {
+        format!("line {first}")
+    } else {
+        format!("lines {first}–{last}")
+    }
+}
+
+/// The line a byte offset stands on, counted from one.
+fn line_at(text: &str, byte: usize) -> usize {
+    text.get(..byte.min(text.len()))
+        .map_or(1, |head| head.matches('\n').count() + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use database::{ExecutionScope, ExecutionScopeKind};
+
+    use super::{detail_of, line_at};
+
+    fn candidate(
+        kind: ExecutionScopeKind,
+        start: usize,
+        end: usize,
+        count: usize,
+    ) -> ExecutionScope {
+        ExecutionScope {
+            kind,
+            label: String::new(),
+            preview: String::new(),
+            sql: String::new(),
+            start_byte: start,
+            end_byte: end,
+            statement_count: count,
+        }
+    }
+
+    #[test]
+    fn the_detail_of_a_row_names_the_lines_it_covers() {
+        let console = "SELECT 1;\nSELECT 2;\nSELECT 3;";
+        assert_eq!(line_at(console, 10), 2, "a byte on the second line");
+        assert_eq!(
+            detail_of(
+                &candidate(ExecutionScopeKind::Statement, 10, 19, 1),
+                console
+            ),
+            "line 2"
+        );
+        assert_eq!(
+            detail_of(
+                &candidate(ExecutionScopeKind::Script, 0, console.len(), 3),
+                console
+            ),
+            "lines 1–3"
+        );
+        assert_eq!(
+            detail_of(&candidate(ExecutionScopeKind::Subquery, 0, 8, 1), console),
+            "line 1"
+        );
     }
 }

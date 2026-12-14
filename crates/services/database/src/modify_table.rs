@@ -215,6 +215,105 @@ pub fn diff_table_ddl(
     Ok(statements)
 }
 
+/// The `CREATE TABLE` of a table the user builds from nothing, with its keys and its
+/// indexes, or the reason the draft cannot become the table. The columns come first, then
+/// the foreign keys, then the primary key, as a product reads a table definition.
+pub fn create_table_ddl(draft: &TableDraft, dialect: Dialect) -> Result<Vec<String>, String> {
+    validate_new(draft)?;
+    let table = qualified_table(draft.schema.trim(), draft.name.trim(), dialect);
+    let mut lines: Vec<String> = Vec::new();
+    let mut primary: Vec<String> = Vec::new();
+    for column in &draft.columns {
+        lines.push(column_definition(column, dialect));
+        if column.primary_key {
+            primary.push(quoted(column.name.trim(), dialect));
+        }
+    }
+    for key in &draft.foreign_keys {
+        let target = qualified_table(key.target_schema.trim(), key.target_table.trim(), dialect);
+        let mut line = format!(
+            "CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {target}({})",
+            quoted(key.name.trim(), dialect),
+            quoted_names(&key.columns, dialect),
+            quoted_names(&key.target_columns, dialect)
+        );
+        if key.on_delete != ReferentialAction::NoAction {
+            line.push_str(&format!(" ON DELETE {}", key.on_delete.as_sql()));
+        }
+        if key.on_update != ReferentialAction::NoAction {
+            line.push_str(&format!(" ON UPDATE {}", key.on_update.as_sql()));
+        }
+        lines.push(line);
+    }
+    if !primary.is_empty() {
+        lines.push(format!("PRIMARY KEY ({})", primary.join(", ")));
+    }
+    let mut statements = vec![format!(
+        "CREATE TABLE {table} (\n    {}\n);",
+        lines.join(",\n    ")
+    )];
+    for index in &draft.indexes {
+        statements.push(add_index(&table, index, dialect));
+    }
+    Ok(statements)
+}
+
+/// The checks of a table the user builds from nothing: it is named, it has at least one
+/// column, no two columns share a name, and every key and index names itself and its rows.
+fn validate_new(draft: &TableDraft) -> Result<(), String> {
+    if draft.name.trim().is_empty() {
+        return Err("The name of the table is empty.".to_owned());
+    }
+    if draft.columns.is_empty() {
+        return Err("The table has no columns.".to_owned());
+    }
+    let mut names: HashSet<String> = HashSet::new();
+    for column in &draft.columns {
+        let name = column.name.trim();
+        if name.is_empty() {
+            return Err("The name of a column is empty.".to_owned());
+        }
+        if column.data_type.trim().is_empty() {
+            return Err(format!("The type of the column {name} is empty."));
+        }
+        if !names.insert(name.to_lowercase()) {
+            return Err(format!("The table has two columns named {name}."));
+        }
+    }
+    for key in &draft.foreign_keys {
+        if key.name.trim().is_empty() {
+            return Err("The name of a foreign key is empty.".to_owned());
+        }
+        if key.columns.is_empty() {
+            return Err(format!(
+                "The foreign key {} names no column.",
+                key.name.trim()
+            ));
+        }
+        if key.target_table.trim().is_empty() {
+            return Err(format!(
+                "The foreign key {} names no target table.",
+                key.name.trim()
+            ));
+        }
+        if key.target_columns.is_empty() {
+            return Err(format!(
+                "The foreign key {} names no target column.",
+                key.name.trim()
+            ));
+        }
+    }
+    for index in &draft.indexes {
+        if index.name.trim().is_empty() {
+            return Err("The name of an index is empty.".to_owned());
+        }
+        if index.columns.is_empty() {
+            return Err(format!("The index {} names no column.", index.name.trim()));
+        }
+    }
+    Ok(())
+}
+
 /// A name in the quotes of the product. SQL Server wraps a name in brackets, which the
 /// `quote_name` of the dialect does not do, and a closing bracket inside is doubled.
 fn quoted(name: &str, dialect: Dialect) -> String {
@@ -1036,5 +1135,103 @@ mod tests {
         assert_eq!(key.original_name.as_deref(), Some("FK_CUSTOMERS_CITY"));
         assert_eq!(key.target_schema, "PUBLIC");
         assert_eq!(key.on_delete, ReferentialAction::NoAction);
+    }
+
+    #[test]
+    fn a_new_table_is_created_with_its_columns_keys_and_indexes() {
+        let draft = TableDraft {
+            schema: "PUBLIC".into(),
+            name: "PETS".into(),
+            columns: vec![
+                ColumnDraft {
+                    name: "ID".into(),
+                    data_type: "INTEGER".into(),
+                    primary_key: true,
+                    ..ColumnDraft::default()
+                },
+                ColumnDraft {
+                    name: "NAME".into(),
+                    data_type: "VARCHAR(40)".into(),
+                    nullable: false,
+                    default_value: "'pet'".into(),
+                    ..ColumnDraft::default()
+                },
+            ],
+            foreign_keys: vec![ForeignKeyDraft {
+                name: "FK_PETS_OWNER".into(),
+                columns: vec!["OWNER_ID".into()],
+                target_schema: "PUBLIC".into(),
+                target_table: "OWNERS".into(),
+                target_columns: vec!["ID".into()],
+                on_delete: ReferentialAction::Cascade,
+                on_update: ReferentialAction::NoAction,
+                ..ForeignKeyDraft::default()
+            }],
+            indexes: vec![IndexDraft {
+                name: "IX_PETS_NAME".into(),
+                unique: true,
+                columns: vec!["NAME".into()],
+                ..IndexDraft::default()
+            }],
+        };
+        assert_eq!(
+            create_table_ddl(&draft, Dialect::PostgreSql).expect("the draft is valid"),
+            vec![
+                "CREATE TABLE \"PUBLIC\".\"PETS\" (\n    \"ID\" INTEGER NOT NULL,\n    \"NAME\" VARCHAR(40) NOT NULL DEFAULT 'pet',\n    CONSTRAINT \"FK_PETS_OWNER\" FOREIGN KEY (\"OWNER_ID\") REFERENCES \"PUBLIC\".\"OWNERS\"(\"ID\") ON DELETE CASCADE,\n    PRIMARY KEY (\"ID\")\n);",
+                "CREATE UNIQUE INDEX \"IX_PETS_NAME\" ON \"PUBLIC\".\"PETS\" (\"NAME\");",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_new_table_needs_a_name_and_a_column() {
+        let mut draft = TableDraft {
+            schema: "PUBLIC".into(),
+            name: String::new(),
+            ..TableDraft::default()
+        };
+        assert_eq!(
+            create_table_ddl(&draft, Dialect::H2).unwrap_err(),
+            "The name of the table is empty."
+        );
+        draft.name = "PETS".into();
+        assert_eq!(
+            create_table_ddl(&draft, Dialect::H2).unwrap_err(),
+            "The table has no columns."
+        );
+        draft.columns.push(ColumnDraft {
+            name: "ID".into(),
+            data_type: String::new(),
+            ..ColumnDraft::default()
+        });
+        assert_eq!(
+            create_table_ddl(&draft, Dialect::H2).unwrap_err(),
+            "The type of the column ID is empty."
+        );
+    }
+
+    #[test]
+    fn the_auto_increment_of_a_new_column_reads_as_its_product_writes_it() {
+        let draft = TableDraft {
+            schema: "PUBLIC".into(),
+            name: "PETS".into(),
+            columns: vec![ColumnDraft {
+                name: "ID".into(),
+                data_type: "INTEGER".into(),
+                primary_key: true,
+                auto_increment: true,
+                ..ColumnDraft::default()
+            }],
+            ..TableDraft::default()
+        };
+        assert!(
+            create_table_ddl(&draft, Dialect::MySql).unwrap()[0].contains("AUTO_INCREMENT"),
+            "MySQL writes AUTO_INCREMENT"
+        );
+        assert!(
+            create_table_ddl(&draft, Dialect::PostgreSql).unwrap()[0]
+                .contains("GENERATED BY DEFAULT AS IDENTITY"),
+            "PostgreSQL writes an identity"
+        );
     }
 }
