@@ -15,10 +15,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ::base::Cancel;
 use database::{
-    Column, Command, Dialect, DownloadProgress, Driver, DriverKind, Event, ExplainNode,
-    ExplainPlan, ExportFormat, Exporter, HistoryEntry, HistoryStore, Launch, MAX_RESULT_BYTES,
-    MAX_RESULT_ROWS, Param, PasswordStore, QuickDocTarget, ResultSet, Secret, Session, Source,
-    SourceId, SourceStore, Suggestion, Support, Table, TableKind, TableRef, Value,
+    Column, Command, Dialect, DownloadProgress, Driver, DriverKind, Event, ExecutionScope,
+    ExplainNode, ExplainPlan, ExportFormat, Exporter, HistoryEntry, HistoryStore, Launch,
+    MAX_RESULT_BYTES, MAX_RESULT_ROWS, ObjectEntry, ObjectKind, Param, PasswordStore,
+    QuickDocTarget, ResultSet, Secret, Session, Source, SourceColor, SourceId, SourceSafety,
+    SourceSafetyStore, SourceStore, Suggestion, Support, Table, TableKind, TableRef, Value,
     asked_parameters, bind_parameters,
 };
 use editor_view::{EditorView, ExtraTemplates, FileBar, RunFiles};
@@ -36,14 +37,24 @@ use ui_kit::prelude::*;
 use ui_kit::*;
 use workspace::{DATABASE_RESULTS_TOOL, DATABASE_TOOL, Settings, Stop, TabTitles, Workspace};
 
+use crate::database_bookmarks::{BookmarkAction, OnBookmark, SavedQueriesModal};
+use crate::database_chooser::{ChooseScope, StatementChooserModal};
+use crate::database_compare::{CompareSide, ConsoleOpen, SchemaCompareDialog};
+use crate::database_console_manage::{OnConsoleRename, RenameConsoleModal};
 use crate::database_data::DatabaseDataView;
+use crate::database_diagram::DatabaseDiagramView;
+use crate::database_generator::{DataGeneratorDialog, GeneratorAction};
+use crate::database_go_to::{GoToObjectModal, OpenObject};
 use crate::database_history::{HistoryAction, HistoryPick, QueryHistoryDialog};
+use crate::database_import::{ImportAction, ImportDataDialog};
 use crate::database_modify::ModifyTableDialog;
 use crate::database_password;
 use crate::database_quick_doc::QuickDocModal;
+use crate::database_result_diff::ResultDiffModal;
 use crate::database_sources::{
     DataSourcesDialog, Opening, Snapshot, SourceChange, SourceEdit, probe_outcome,
 };
+use crate::database_stats::{ColumnStatsModal, StatsFilter};
 use crate::database_tree::{self, Fold};
 use crate::mcp_database::{DatabaseBridge, Job as DatabaseJob};
 
@@ -333,6 +344,8 @@ enum AfterConnect {
         text: String,
         max_rows: Option<usize>,
         stop_on_error: bool,
+        /// The read-only guard still applies: a run the user allowed clears it.
+        guard: bool,
     },
 }
 
@@ -465,6 +478,18 @@ pub(crate) struct TableActionPrompt {
 pub(crate) enum TableAction {
     Truncate,
     Drop,
+}
+
+/// A run that a read-only source held back: the statements wait for `Execute Anyway`, and
+/// Cancel drops them. The verb is the keyword of the first statement that may change data.
+#[derive(Clone, Debug)]
+pub(crate) struct ReadOnlyAsk {
+    pub(crate) source: SourceId,
+    pub(crate) database: Option<String>,
+    pub(crate) text: String,
+    pub(crate) max_rows: Option<usize>,
+    pub(crate) stop_on_error: bool,
+    pub(crate) verb: &'static str,
 }
 
 /// What the Manage form of the tree does: a statement about a database, a schema or a
@@ -1098,6 +1123,12 @@ pub struct DatabasePanel {
     result_filter: TextField,
     /// Whether the field of the filter of the result is open.
     result_filter_open: bool,
+    /// The rows a console statement reads at a time, as the limit dropdown of the toolbar
+    /// asks: `None` follows the settings, `Some(Some(rows))` reads that many rows, and
+    /// `Some(None)` asks for every row without a limit.
+    result_limit_override: Option<Option<usize>>,
+    /// The grid of the active result is turned: its columns are the rows of the grid.
+    result_transpose: bool,
     sort: Option<(usize, bool)>,
     selected_cell: Option<(usize, usize)>,
     /// The sources whose console is in Manual, by source and database: a statement waits for
@@ -1125,6 +1156,8 @@ pub struct DatabasePanel {
     export: Option<ExportJob>,
     /// The Truncate or Drop of a table that waits for the answer of the user.
     pub(crate) table_action: Option<TableActionPrompt>,
+    /// The run that a read-only source held back, and the statement that would change it.
+    pub(crate) read_only_ask: Option<ReadOnlyAsk>,
     /// The Create, Rename or Drop form of a database, a schema or a table.
     pub(crate) manage: Option<ManageDialog>,
     /// The window of the tab: a console closes itself once its transaction is decided.
@@ -1212,6 +1245,9 @@ pub struct DatabasePanel {
     tool_queries: HashMap<u64, DatabaseJob>,
     /// The job of a tool whose statement the console is about to take.
     pending_tool_job: Option<DatabaseJob>,
+    /// The safety of the sources, the read-only flag and the color of a tag, kept in the
+    /// state folder beside the sources.
+    safety_store: SourceSafetyStore,
 }
 
 impl DatabasePanel {
@@ -1271,6 +1307,8 @@ impl DatabasePanel {
                 console_history: Vec::new(),
                 result_filter: TextField::default(),
                 result_filter_open: false,
+                result_limit_override: None,
+                result_transpose: false,
                 sort: None,
                 selected_cell: None,
                 manual: HashMap::new(),
@@ -1284,6 +1322,7 @@ impl DatabasePanel {
                 export_dialog: None,
                 export: None,
                 table_action: None,
+                read_only_ask: None,
                 manage: None,
                 window: None,
                 results_dock: None,
@@ -1334,6 +1373,7 @@ impl DatabasePanel {
                 tool_database: None,
                 tool_queries: HashMap::new(),
                 pending_tool_job: None,
+                safety_store: SourceSafetyStore::load(&state_dir),
             };
             panel.load_sources(cx);
             panel.load_migrations(cx);
@@ -1394,6 +1434,31 @@ impl DatabasePanel {
     /// The drivers the project already has.
     pub fn drivers(&self) -> Vec<Driver> {
         self.drivers.clone()
+    }
+
+    /// The safety of a source: whether a statement that changes it is refused, and the color
+    /// of its tag.
+    pub(crate) fn safety_for(&self, id: &SourceId) -> SourceSafety {
+        self.safety_store.get(id)
+    }
+
+    /// Sets the safety of a source and writes the store, so that the next session reads the
+    /// flag and the color the user picked.
+    pub(crate) fn set_safety(
+        &mut self,
+        id: SourceId,
+        safety: SourceSafety,
+        cx: &mut Context<Self>,
+    ) {
+        self.safety_store.set(id, safety);
+        if let Err(error) = self.safety_store.save(&self.state_dir) {
+            self.status = Some(format!(
+                "The safety of the connections was not saved: {error}"
+            ));
+        }
+        // The rows above the SQL files show the marks of their source.
+        self.refresh_sql_bars(cx);
+        cx.notify();
     }
 
     /// The tables and views of one source, as the tree shows them.
@@ -2776,6 +2841,86 @@ impl DatabasePanel {
             let _ = job.await;
         })
         .detach();
+    }
+
+    /// Copies the connections of the project to the clipboard as a JSON bundle that another
+    /// project, or another machine, reads with Import Data Sources.
+    fn export_sources(&mut self, cx: &mut Context<Self>) {
+        match database::export_sources_json(&self.sources) {
+            Ok(json) => {
+                cx.write_to_clipboard(ui_kit::ClipboardItem::new_string(json));
+                self.status = Some(format!(
+                    "{} data source(s) copied as JSON.",
+                    self.sources.len()
+                ));
+            }
+            Err(reason) => self.status = Some(reason),
+        }
+        cx.notify();
+    }
+
+    /// Asks for the JSON bundles to import with the system dialog.
+    fn prompt_import_sources(&mut self, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Import Data Sources".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = paths.await else {
+                return;
+            };
+            this.update(cx, |panel, cx| panel.import_sources_files(paths, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Adds the connections of the JSON files to the project: a connection the project
+    /// already has stays as it is, and every other one is added under a free name and id.
+    /// A file that cannot be read leaves the sources alone and is named in the status.
+    pub(crate) fn import_sources_files(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let mut added = 0usize;
+        let mut skipped = 0usize;
+        let mut failed: Vec<String> = Vec::new();
+        for path in paths {
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(error) => {
+                    failed.push(format!("{}: {error}", path.display()));
+                    continue;
+                }
+            };
+            match database::parse_sources_json(&text) {
+                Ok(sources) => {
+                    let report = database::merge_imported_sources(&mut self.sources, sources);
+                    added += report.added;
+                    skipped += report.skipped_existing;
+                }
+                Err(reason) => failed.push(format!("{}: {reason}", path.display())),
+            }
+        }
+        if added > 0 {
+            if self.selected.is_none()
+                && let Some(first) = self.sources.first()
+            {
+                self.selected = Some(first.id.clone());
+            }
+            self.save_sources(cx);
+        }
+        let mut message =
+            format!("Imported {added} data source(s); {skipped} already in the project.");
+        if !failed.is_empty() {
+            message.push_str(&format!(" Failed: {}.", failed.join("; ")));
+        }
+        self.status = Some(message.clone());
+        if let Some(workspace) = self.workspace.upgrade() {
+            workspace.update(cx, |workspace, cx| {
+                workspace.notify_user("Import Data Sources", message.clone(), cx)
+            });
+        }
+        cx.notify();
     }
 
     /// Asks the store of the machine whether it can keep passwords, in the background:
@@ -4424,6 +4569,14 @@ impl DatabasePanel {
         self.connect_refused.remove(&source);
         self.expanded.retain(|(known, _, _)| known != &source);
         self.passwords.remove(&source);
+        // The safety of a removed connection goes with it, so a source added under the same
+        // id later starts without the flag and the color of the old one.
+        self.safety_store.remove(&source);
+        if let Err(error) = self.safety_store.save(&self.state_dir) {
+            self.status = Some(format!(
+                "The safety of the connections was not saved: {error}"
+            ));
+        }
         if self.selected.as_ref() == Some(&source) {
             self.selected = self
                 .sources
@@ -4493,7 +4646,7 @@ impl DatabasePanel {
         let stop = cx
             .try_global::<Settings>()
             .is_none_or(|settings| settings.sql_script_stop_on_error);
-        let rows = Some(self.console_rows(cx));
+        let rows = self.effective_console_rows(cx);
         self.start_queue_in(source, database.as_deref(), text, rows, stop, cx);
     }
 
@@ -4508,12 +4661,34 @@ impl DatabasePanel {
         stop_on_error: bool,
         cx: &mut Context<Self>,
     ) {
+        self.start_queue(source, database, text, max_rows, stop_on_error, true, cx);
+    }
+
+    /// Queues the statements of `text` against a database of the source and runs the first
+    /// one, unless the source is read-only and a statement would change it: then the window
+    /// asks first and sends nothing. `guard` is cleared once the user allowed the run, so
+    /// the statements do not ask again on the way to a connection that is not open yet.
+    #[allow(clippy::too_many_arguments)]
+    fn start_queue(
+        &mut self,
+        source: SourceId,
+        database: Option<&str>,
+        text: String,
+        max_rows: Option<usize>,
+        stop_on_error: bool,
+        guard: bool,
+        cx: &mut Context<Self>,
+    ) {
         let database = self.database_target(&source, database);
         let scripted_source = self
             .scripted
             .as_ref()
             .is_some_and(|scripted| scripted.source == source);
         if self.scripted.is_some() && !scripted_source {
+            return;
+        }
+        if guard && let Some(verb) = self.read_only_verb(&source, &text) {
+            self.ask_read_only(source, database, text, max_rows, stop_on_error, verb, cx);
             return;
         }
         if self.scripted.is_none() {
@@ -4532,6 +4707,7 @@ impl DatabasePanel {
                         text,
                         max_rows,
                         stop_on_error,
+                        guard,
                     },
                     cx,
                 );
@@ -4544,6 +4720,7 @@ impl DatabasePanel {
                         text,
                         max_rows,
                         stop_on_error,
+                        guard,
                     },
                     cx,
                 );
@@ -5227,38 +5404,60 @@ impl DatabasePanel {
     }
 
     /// Runs the statement under the caret or the selection of a `.sql` file: the console
-    /// of a source or a script of the project, which the row above the text runs.
+    /// of a source or a script of the project, which the row above the text runs. A caret
+    /// that offers more than one part of the text opens the Choose Statement to Execute
+    /// window first, as Ctrl+Enter does in DataGrip.
     fn execute_file(&mut self, source: SourceId, path: PathBuf, cx: &mut Context<Self>) {
-        let Some(workspace) = self.workspace.upgrade() else {
-            return;
-        };
-        let view = workspace
-            .read(cx)
-            .view_of(&path)
-            .and_then(|view| view.downcast::<EditorView>().ok());
+        let view = self.workspace.upgrade().and_then(|workspace| {
+            workspace
+                .read(cx)
+                .view_of(&path)
+                .and_then(|view| view.downcast::<EditorView>().ok())
+        });
+        self.execute_file_in(source, path, view, cx);
+    }
+
+    /// Runs the parts of a SQL file whose editor the caller holds already, so a run from
+    /// the editor itself never reads the window it is being updated inside.
+    fn execute_file_in(
+        &mut self,
+        source: SourceId,
+        path: PathBuf,
+        view: Option<Entity<EditorView>>,
+        cx: &mut Context<Self>,
+    ) {
         // A run closes the completion list of the console, which would stay over the result.
         if let Some(view) = &view {
             view.update(cx, |view, cx| view.close_completion_list(cx));
         }
-        let text = match view {
-            Some(view) => {
-                let selection = view.read(cx).selected_text();
-                selection.or_else(|| {
-                    let caret = view.read(cx).caret().0;
-                    view.read(cx)
-                        .text()
-                        .and_then(|text| database::statement_at(&text, caret))
-                })
+        let database = self.console_database_of(&path);
+        match sql_execution(&path, view.as_ref(), cx) {
+            SqlExecution::Empty => {}
+            SqlExecution::Run(text) => {
+                let rows = self.effective_console_rows(cx);
+                self.run_sql_in(source, database, text, rows, cx);
             }
-            // No tab of the file is open: the file still holds the statements the button
-            // runs, and the first one is the one the caret would stand in.
-            None => std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|text| database::statement_at(&text, 0)),
-        };
-        if let Some(text) = text {
-            let database = self.console_database_of(&path);
-            self.run_sql_in(source, database, text, Some(self.console_rows(cx)), cx);
+            // A window that is gone cannot ask: the statement under the caret runs, as it
+            // did before the window asked.
+            SqlExecution::Choose(candidates) if self.window.is_none() => {
+                let Some(first) = candidates.into_iter().next().map(|scope| scope.sql) else {
+                    return;
+                };
+                let rows = self.effective_console_rows(cx);
+                self.run_sql_in(source, database, first, rows, cx);
+            }
+            SqlExecution::Choose(candidates) => {
+                let panel = cx.entity();
+                let choose: ChooseScope = Arc::new(move |scope, _window, cx| {
+                    panel.update(cx, |panel, cx| {
+                        let rows = panel.effective_console_rows(cx);
+                        panel.run_sql_in(source.clone(), database.clone(), scope.sql, rows, cx);
+                    });
+                });
+                self.show_modal_later(cx, move |_panel, workspace, window, cx| {
+                    StatementChooserModal::show(candidates, choose, workspace, window, cx);
+                });
+            }
         }
     }
 
@@ -5280,6 +5479,63 @@ impl DatabasePanel {
             .map_or(workspace::DEFAULT_DATABASE_PAGE_ROWS, |settings| {
                 settings.database_page_rows
             }) as usize
+    }
+
+    /// The rows a console statement reads at a time, with the limit the dropdown of the
+    /// toolbar picked: `None` asks the driver for every row, without a `LIMIT`.
+    fn effective_console_rows(&self, cx: &App) -> Option<usize> {
+        match self.result_limit_override {
+            Some(limit) => limit,
+            None => Some(self.console_rows(cx)),
+        }
+    }
+
+    /// The label of the limit dropdown: the rows it reads now, or `All` without a limit.
+    fn result_limit_label(&self, cx: &App) -> String {
+        match self.result_limit_override {
+            Some(Some(rows)) => format!("Limit: {}", group_digits(rows as u64)),
+            Some(None) => "Limit: All".to_owned(),
+            None => format!("Limit: {}", group_digits(self.console_rows(cx) as u64)),
+        }
+    }
+
+    /// The rows the limit dropdown offers, with the one the console reads now marked.
+    fn show_result_limit_menu(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let current = self.effective_console_rows(cx);
+        let mut entries: Vec<MenuEntry> = Vec::new();
+        for rows in RESULT_LIMITS {
+            let panel = cx.entity();
+            let mut entry = MenuEntry::new(
+                format!("{} rows", group_digits(rows as u64)),
+                move |_, cx| {
+                    panel.update(cx, |panel, cx| {
+                        panel.result_limit_override = Some(Some(rows));
+                        cx.notify();
+                    });
+                },
+            );
+            if current == Some(rows) {
+                entry = entry.icon("general/check");
+            }
+            entries.push(entry);
+        }
+        let all_panel = cx.entity();
+        let mut all = MenuEntry::new("All rows (no limit)", move |_, cx| {
+            all_panel.update(cx, |panel, cx| {
+                panel.result_limit_override = Some(None);
+                cx.notify();
+            });
+        });
+        if current.is_none() {
+            all = all.icon("general/check");
+        }
+        entries.push(all);
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        workspace.update(cx, |workspace, cx| {
+            workspace.show_menu(position, entries, cx)
+        });
     }
 
     /// Stops the statement of the selected source: the helper calls `cancel` on it and
@@ -5367,8 +5623,10 @@ impl DatabasePanel {
         let database = tab.database.clone();
         let statement = tab.statement.clone();
         let shown = tab.result.as_ref().map_or(0, |result| result.rows.len());
-        let step = self.console_rows(cx);
-        let limit = shown.max(step) + step;
+        // Load More adds a page of the limit dropdown; `All` reads the whole answer again.
+        let limit = self
+            .effective_console_rows(cx)
+            .map(|step| shown.max(step) + step);
         if self.scripted.is_some() {
             // The scripted answer never grows; the tab still shows how many rows it read.
             return;
@@ -5377,7 +5635,7 @@ impl DatabasePanel {
         let id = self.next();
         if let Some(index) = self.results.iter().position(|tab| tab.id == tab_id) {
             let tab = &mut self.results[index];
-            tab.limit = Some(limit);
+            tab.limit = limit;
             tab.elapsed = None;
             tab.error = None;
             tab.total = None;
@@ -5400,7 +5658,7 @@ impl DatabasePanel {
                         id,
                         sql: statement,
                         timeout: None,
-                        max_rows: Some(limit),
+                        max_rows: limit,
                         params,
                     })
                     .is_ok()
@@ -5413,6 +5671,64 @@ impl DatabasePanel {
             self.selected_cell = None;
             cx.notify();
         }
+    }
+
+    /// How many tabs of the console hold a result to compare.
+    fn results_with_rows(&self) -> usize {
+        self.results
+            .iter()
+            .filter(|tab| tab.result.is_some())
+            .count()
+    }
+
+    /// Opens the compare of the active result and the second one in the list, as Compare
+    /// Results… of the console toolbar does.
+    fn compare_results(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tabs: Vec<(u64, String, ResultSet)> = self
+            .results
+            .iter()
+            .filter_map(|tab| {
+                let result = tab.result.as_ref()?;
+                Some((tab.id, tab.title(), result.clone()))
+            })
+            .collect();
+        if tabs.len() < 2 {
+            return;
+        }
+        let left = self
+            .active_result
+            .and_then(|active| tabs.iter().position(|(id, _, _)| *id == active))
+            .unwrap_or(0);
+        let right = (0..tabs.len()).find(|index| *index != left).unwrap_or(1);
+        let snapshots: Vec<(String, ResultSet)> = tabs
+            .into_iter()
+            .map(|(_, title, result)| (title, result))
+            .collect();
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        workspace.update(cx, |workspace, cx| {
+            ResultDiffModal::show(snapshots, left, right, workspace, window, cx)
+        });
+    }
+
+    /// Copies the whole result of a tab in the format the cell menu asks for. The table of an
+    /// `INSERT` is the one the statement names, or a placeholder.
+    fn copy_result_as(&mut self, tab_id: u64, format: ExportFormat, cx: &mut Context<Self>) {
+        let Some(tab) = self.results.iter().find(|tab| tab.id == tab_id) else {
+            return;
+        };
+        let Some(result) = tab.result.as_ref() else {
+            return;
+        };
+        let dialect = self.dialect_of(&tab.source);
+        let table =
+            database::single_table(&tab.statement).unwrap_or_else(|| TableRef::new("", "result"));
+        let text =
+            database::format_selection(format, dialect, table, &result.columns, &result.rows);
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.status = Some(format!("The result is copied as {}.", format.title()));
+        cx.notify();
     }
 
     /// Opens the tab of a table or a view: its rows, edited in place.
@@ -5539,6 +5855,184 @@ impl DatabasePanel {
                 );
             }
         });
+    }
+
+    /// The tables and views of every loaded database of every source, with their schemas and
+    /// columns, as the Go to Database Object window lists them. The tree is not filtered
+    /// here: an object of a folded branch is found too.
+    fn object_entries(&self) -> Vec<ObjectEntry> {
+        let mut entries = Vec::new();
+        for (source, database, tables) in database_tree::table_groups(&self.tree_input()) {
+            let name = self.source_title(&source);
+            entries.extend(database::collect_object_entries(
+                &source,
+                &name,
+                database.as_deref(),
+                &tables,
+            ));
+        }
+        entries
+    }
+
+    /// Opens the Go to Database Object window over the objects the tree loaded.
+    fn go_to_object(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entries = self.object_entries();
+        if entries.is_empty() {
+            self.status = Some("The tree has no objects yet: connect a source first.".to_owned());
+            cx.notify();
+            return;
+        }
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let panel = cx.entity();
+        let on_open: OpenObject = Arc::new(move |entry, reveal, window, cx| {
+            panel.update(cx, |panel, cx| {
+                if reveal {
+                    panel.reveal_object(&entry, cx);
+                } else {
+                    panel.open_object(&entry, window, cx);
+                }
+            });
+        });
+        workspace.update(cx, |workspace, cx| {
+            GoToObjectModal::show(entries, on_open, workspace, window, cx);
+        });
+    }
+
+    /// Opens the data of the table or the view an object entry names, in the database it
+    /// hovers under. A database or a schema of its own has no rows to show.
+    fn open_object(&mut self, entry: &ObjectEntry, window: &mut Window, cx: &mut Context<Self>) {
+        if entry.table.is_empty() {
+            self.status = Some(format!("{} has no rows to open.", entry.name));
+            cx.notify();
+            return;
+        }
+        let Some(table) = self.table_named(
+            &entry.source_id,
+            entry.database.as_deref(),
+            &entry.schema,
+            &entry.table,
+        ) else {
+            self.status = Some(format!("{} is not loaded in the tree.", entry.table));
+            cx.notify();
+            return;
+        };
+        self.open_data_in(
+            entry.source_id.clone(),
+            entry.database.clone(),
+            table,
+            window,
+            cx,
+        );
+    }
+
+    /// Opens the branches of the tree that hold an object entry and puts the cursor on it,
+    /// so Reveal in Tree shows the row.
+    fn reveal_object(&mut self, entry: &ObjectEntry, cx: &mut Context<Self>) {
+        let source = entry.source_id.clone();
+        self.unfolded.insert(Fold::Source(source.clone()));
+        if let Some(database) = entry.database.as_ref().filter(|name| !name.is_empty()) {
+            self.unfolded.insert(Fold::Database {
+                source: source.clone(),
+                database: database.clone(),
+            });
+        }
+        if !entry.schema.is_empty() {
+            self.unfolded.insert(Fold::Schema {
+                source: source.clone(),
+                schema: entry.schema.clone(),
+            });
+        }
+        if !entry.table.is_empty() {
+            let group = if entry.kind == ObjectKind::View {
+                "views"
+            } else {
+                "tables"
+            };
+            self.unfolded.insert(Fold::Group {
+                source: source.clone(),
+                schema: entry.schema.clone(),
+                group,
+            });
+            self.expanded
+                .insert((source.clone(), entry.schema.clone(), entry.table.clone()));
+            if entry.kind == ObjectKind::Column {
+                self.unfolded.insert(Fold::Part {
+                    source: source.clone(),
+                    schema: entry.schema.clone(),
+                    table: entry.table.clone(),
+                    part: "columns",
+                });
+            }
+        }
+        let rows = database_tree::entries(&self.tree_input());
+        let paths = database_tree::paths(&rows);
+        let found = rows.iter().enumerate().find_map(|(index, row)| {
+            let matches = match (&row.action, entry.kind) {
+                (
+                    database_tree::Action::Table {
+                        source: known,
+                        database,
+                        table,
+                    },
+                    ObjectKind::Table | ObjectKind::View | ObjectKind::Column,
+                ) => {
+                    known == &entry.source_id
+                        && table.name == entry.table
+                        && database.as_deref() == entry.database.as_deref()
+                }
+                (
+                    database_tree::Action::Database {
+                        source: known,
+                        database,
+                    },
+                    ObjectKind::Database,
+                ) => known == &entry.source_id && database == &entry.name,
+                (
+                    database_tree::Action::Fold(Fold::Schema {
+                        source: known,
+                        schema,
+                    }),
+                    ObjectKind::Schema,
+                ) => known == &entry.source_id && schema == &entry.name,
+                _ => false,
+            };
+            matches.then(|| paths[index].clone())
+        });
+        self.selected_cell = None;
+        match found {
+            Some(path) => {
+                self.tree_cursor = Some(path);
+                // The cursor moved to a row that may be out of sight: the tree scrolls to it
+                // on the next frame.
+                self.tree_reveal = true;
+            }
+            None => {
+                self.status = Some(format!("{} is not in the tree yet.", entry.name));
+            }
+        }
+        cx.notify();
+    }
+
+    /// The table the tree holds for a schema of a database of a source.
+    fn table_named(
+        &self,
+        source: &SourceId,
+        database: Option<&str>,
+        schema: &str,
+        name: &str,
+    ) -> Option<Table> {
+        let from_database = database.and_then(|database| {
+            self.database_tables
+                .get(&(source.clone(), database.to_owned()))
+        });
+        from_database
+            .into_iter()
+            .chain(self.tables.get(source))
+            .flatten()
+            .find(|table| table.name == name && table.schema == schema)
+            .cloned()
     }
 
     /// The menu of a source in the tree: its console, its databases and schemas, its copy,
@@ -5774,10 +6268,10 @@ impl DatabasePanel {
             let modify_source = source.clone();
             let modify_table = table.clone();
             let modify_dialect = self.dialect_of(&source);
-            let drop = panel;
-            let drop_source = source;
-            let drop_database = database;
-            let drop_table = table;
+            let drop = panel.clone();
+            let drop_source = source.clone();
+            let drop_database = database.clone();
+            let drop_table = table.clone();
             entries.push(MenuEntry::new("Drop Table…", move |_, cx| {
                 drop.update(cx, |panel, cx| {
                     panel.ask_table_action(
@@ -5814,12 +6308,407 @@ impl DatabasePanel {
             })
             .shortcut("Ctrl+Q"),
         );
+        // The rows below are new, so the ones the menu already had keep their places.
+        entries.push(MenuEntry::separator());
+        let table_diagram = cx.entity();
+        let table_diagram_source = source.clone();
+        let table_diagram_database = database.clone();
+        let table_diagram_table = table.clone();
+        let schema_diagram = cx.entity();
+        let schema_diagram_source = source.clone();
+        let schema_diagram_database = database.clone();
+        let schema_diagram_schema = table.schema.clone();
+        entries.push(MenuEntry::submenu(
+            "Diagrams",
+            vec![
+                MenuEntry::new("Show Table Diagram (Related)", move |window, cx| {
+                    table_diagram.update(cx, |panel, cx| {
+                        panel.show_table_diagram(
+                            table_diagram_source.clone(),
+                            table_diagram_database.clone(),
+                            table_diagram_table.clone(),
+                            true,
+                            window,
+                            cx,
+                        )
+                    });
+                }),
+                MenuEntry::new("Show Schema Diagram (All Tables)", move |window, cx| {
+                    schema_diagram.update(cx, |panel, cx| {
+                        panel.show_schema_diagram(
+                            schema_diagram_source.clone(),
+                            schema_diagram_database.clone(),
+                            Some(schema_diagram_schema.clone()),
+                            window,
+                            cx,
+                        )
+                    });
+                }),
+            ],
+        ));
+        if table.kind != TableKind::View {
+            let import = cx.entity();
+            let import_source = source.clone();
+            let import_database = database.clone();
+            let import_table = table.clone();
+            entries.push(MenuEntry::new(
+                "Import Data from File…",
+                move |window, cx| {
+                    import.update(cx, |panel, cx| {
+                        panel.open_import(
+                            import_source.clone(),
+                            import_database.clone(),
+                            import_table.clone(),
+                            window,
+                            cx,
+                        )
+                    });
+                },
+            ));
+        }
+        let compare = cx.entity();
+        let compare_source = source.clone();
+        let compare_database = database.clone();
+        entries.push(MenuEntry::new("Compare Structure…", move |window, cx| {
+            compare.update(cx, |panel, cx| {
+                panel.open_compare(compare_source.clone(), compare_database.clone(), window, cx)
+            });
+        }));
+        // The generator writes rows into the table it was opened on: `Generate & Insert`
+        // sends the batches to the database of the table, and `Open in Console` puts them
+        // in the console of its source.
+        let generate_workspace = self.workspace.upgrade();
+        let generate_source = source.clone();
+        let generate_database = database.clone();
+        let generate_table = table.clone();
+        let generate_dialect = self.dialect_of(&source);
+        let generate_name = self.source_title(&source);
+        let generate_panel = cx.entity();
+        if !matches!(table.kind, TableKind::View) {
+            entries.push(MenuEntry::new(
+                "Generate Test Data…",
+                move |window, cx| {
+                    let Some(workspace) = generate_workspace.clone() else {
+                        return;
+                    };
+                    let (panel, source, database) = (
+                        generate_panel.clone(),
+                        generate_source.clone(),
+                        generate_database.clone(),
+                    );
+                    let on_run: GeneratorAction =
+                        Arc::new(move |statements, to_console, window, cx| {
+                            let text = statements.join("\n");
+                            panel.update(cx, |panel, cx| {
+                                if to_console {
+                                    panel.insert_statements_in_console(
+                                        source.clone(),
+                                        database.clone(),
+                                        &text,
+                                        window,
+                                        cx,
+                                    );
+                                } else {
+                                    panel.run_sql_in(
+                                        source.clone(),
+                                        database.clone(),
+                                        text.clone(),
+                                        None,
+                                        cx,
+                                    );
+                                }
+                            });
+                        });
+                    workspace.update(cx, |workspace, cx| {
+                        DataGeneratorDialog::show(
+                            generate_name.clone(),
+                            generate_database.clone(),
+                            generate_table.clone(),
+                            generate_dialect,
+                            on_run,
+                            workspace,
+                            window,
+                            cx,
+                        );
+                    });
+                },
+            ));
+        }
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
         workspace.update(cx, |workspace, cx| {
             workspace.show_menu(position, entries, cx)
         });
+    }
+
+    /// Opens the ER diagram of a table with its neighbours, or of a schema or a database.
+    #[allow(clippy::too_many_arguments)]
+    fn show_diagram(
+        &mut self,
+        source: SourceId,
+        database: Option<String>,
+        schema: Option<String>,
+        focus: Option<Table>,
+        neighbors_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let database = self.database_target(&source, database.as_deref());
+        let mut tables = self.diagram_tables(&source, database.as_deref(), schema.as_deref());
+        if let Some(table) = &focus
+            && !tables
+                .iter()
+                .any(|known| known.schema == table.schema && known.name == table.name)
+        {
+            tables.push(table.clone());
+        }
+        if tables.is_empty() {
+            return;
+        }
+        let title = self.diagram_title(
+            &source,
+            database.as_deref(),
+            schema.as_deref(),
+            focus.as_ref(),
+        );
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        DatabaseDiagramView::open_for_workspace(
+            &workspace,
+            title,
+            tables,
+            focus,
+            neighbors_only,
+            window,
+            cx,
+        );
+    }
+
+    /// The tables the diagram of a database or one of its schemas is built from.
+    fn diagram_tables(
+        &self,
+        source: &SourceId,
+        database: Option<&str>,
+        schema: Option<&str>,
+    ) -> Vec<Table> {
+        let mut tables = match database {
+            Some(database) => self
+                .database_tables
+                .get(&(source.clone(), database.to_owned()))
+                .cloned()
+                .unwrap_or_default(),
+            None => self.tables.get(source).cloned().unwrap_or_default(),
+        };
+        if let Some(schema) = schema {
+            tables.retain(|table| table.schema.eq_ignore_ascii_case(schema));
+        }
+        tables
+    }
+
+    /// The title of a diagram: the table it is about, or the source, database and schema.
+    fn diagram_title(
+        &self,
+        source: &SourceId,
+        database: Option<&str>,
+        schema: Option<&str>,
+        focus: Option<&Table>,
+    ) -> String {
+        if let Some(table) = focus {
+            return if table.schema.is_empty() {
+                table.name.clone()
+            } else {
+                format!("{}.{}", table.schema, table.name)
+            };
+        }
+        let mut title = self.source_title(source);
+        if let Some(database) = database {
+            title.push_str(" / ");
+            title.push_str(database);
+        }
+        if let Some(schema) = schema {
+            title.push_str(" / ");
+            title.push_str(schema);
+        }
+        title
+    }
+
+    /// Opens the diagram of one table with the tables it references and the ones that
+    /// reference it.
+    fn show_table_diagram(
+        &mut self,
+        source: SourceId,
+        database: Option<String>,
+        table: Table,
+        related: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let focus = related.then_some(table);
+        self.show_diagram(source, database, None, focus, related, window, cx);
+    }
+
+    /// Opens the diagram of every table of a schema, or of a database when no schema is
+    /// named.
+    fn show_schema_diagram(
+        &mut self,
+        source: SourceId,
+        database: Option<String>,
+        schema: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_diagram(source, database, schema, None, false, window, cx);
+    }
+
+    /// Opens the Import Data dialog for a table; its callback runs the statements the dialog
+    /// builds against the same source and database.
+    fn open_import(
+        &mut self,
+        source: SourceId,
+        database: Option<String>,
+        table: Table,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let source_name = self.source_title(&source);
+        let dialect = self.dialect_of(&source);
+        let panel = cx.entity().downgrade();
+        let run_source = source.clone();
+        let run_database = database.clone();
+        let on_run: ImportAction = Arc::new(move |statements, _, cx| {
+            if let Some(panel) = panel.upgrade() {
+                panel.update(cx, |panel, cx| {
+                    panel.run_import(run_source.clone(), run_database.clone(), statements, cx)
+                });
+            }
+        });
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        workspace.update(cx, |workspace, cx| {
+            ImportDataDialog::show(
+                source_name,
+                database,
+                table,
+                dialect,
+                on_run,
+                workspace,
+                window,
+                cx,
+            )
+        });
+    }
+
+    /// Runs the statements of the Import Data dialog as one script of the source.
+    pub(crate) fn run_import(
+        &mut self,
+        source: SourceId,
+        database: Option<String>,
+        statements: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let text = statements.join("\n");
+        if text.is_empty() {
+            return;
+        }
+        self.start_queue_in(source, database.as_deref(), text, None, true, cx);
+    }
+
+    /// Opens the Schema Compare dialog with the loaded tables of every source and database,
+    /// preselecting the side the user came from.
+    fn open_compare(
+        &mut self,
+        source: SourceId,
+        database: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let database = self.database_target(&source, database.as_deref());
+        let sides = self.compare_sides();
+        if sides.is_empty() {
+            return;
+        }
+        let left = self.compare_side_index(&sides, &source, database.as_deref());
+        let right = if sides.len() > 1 {
+            (left + 1) % sides.len()
+        } else {
+            left
+        };
+        let panel = cx.entity().downgrade();
+        let console_source = source.clone();
+        let console_database = database.clone();
+        let on_open_console: ConsoleOpen = Arc::new(move |sql, window, cx| {
+            if let Some(panel) = panel.upgrade() {
+                panel.update(cx, |panel, cx| {
+                    panel.new_console_tab(
+                        console_source.clone(),
+                        console_database.clone(),
+                        Some(sql),
+                        window,
+                        cx,
+                    )
+                });
+            }
+        });
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        workspace.update(cx, |workspace, cx| {
+            SchemaCompareDialog::show(sides, left, right, on_open_console, workspace, window, cx)
+        });
+    }
+
+    /// The loaded tables of every source and database, one side of the compare each.
+    fn compare_sides(&self) -> Vec<CompareSide> {
+        let mut sides = Vec::new();
+        for source in &self.sources {
+            let tables = self.tables.get(&source.id).cloned().unwrap_or_default();
+            if !tables.is_empty() {
+                sides.push(CompareSide {
+                    id: source.id.as_str().to_owned(),
+                    label: source.name.clone(),
+                    dialect: self.dialect_of(&source.id),
+                    tables,
+                });
+            }
+            let mut databases: Vec<String> = self
+                .database_tables
+                .iter()
+                .filter(|((known, _), tables)| known == &source.id && !tables.is_empty())
+                .map(|((_, database), _)| database.clone())
+                .collect();
+            databases.sort();
+            for database in databases {
+                let tables = self
+                    .database_tables
+                    .get(&(source.id.clone(), database.clone()))
+                    .cloned()
+                    .unwrap_or_default();
+                sides.push(CompareSide {
+                    id: format!("{}:{}", source.id.as_str(), database),
+                    label: format!("{} / {}", source.name, database),
+                    dialect: self.dialect_of(&source.id),
+                    tables,
+                });
+            }
+        }
+        sides
+    }
+
+    /// The index of the side of a source and database.
+    fn compare_side_index(
+        &self,
+        sides: &[CompareSide],
+        source: &SourceId,
+        database: Option<&str>,
+    ) -> usize {
+        let id = match database {
+            Some(database) => format!("{}:{}", source.as_str(), database),
+            None => source.as_str().to_owned(),
+        };
+        sides.iter().position(|side| side.id == id).unwrap_or(0)
     }
 
     /// Sends a statement of a data tab and answers it through the tab.
@@ -6483,6 +7372,7 @@ impl DatabasePanel {
             return;
         };
         let files = database::list_consoles(&self.state_dir, &source);
+        let count = files.len();
         let open = self.open_tab_paths(cx);
         let panel = cx.weak_entity();
         let mut entries: Vec<MenuEntry> = Vec::new();
@@ -6514,12 +7404,234 @@ impl DatabasePanel {
                 panel.new_console_tab(new_source.clone(), None, None, window, cx)
             });
         }));
+        // The console the user is in: its file is renamed, copied or deleted, as DataGrip
+        // keeps these actions at the end of the switcher.
+        entries.push(MenuEntry::separator());
+        let rename_panel = panel.clone();
+        let rename_source = source.clone();
+        let rename_path = path.clone();
+        entries.push(MenuEntry::new("Rename Console…", move |_, cx| {
+            let _ = rename_panel.update(cx, |panel, cx| {
+                panel.show_rename_console(rename_source.clone(), rename_path.clone(), cx)
+            });
+        }));
+        let duplicate_panel = panel.clone();
+        let duplicate_source = source.clone();
+        let duplicate_path = path.clone();
+        entries.push(MenuEntry::new("Duplicate Console", move |window, cx| {
+            let _ = duplicate_panel.update(cx, |panel, cx| {
+                panel.duplicate_console(
+                    duplicate_source.clone(),
+                    duplicate_path.clone(),
+                    window,
+                    cx,
+                )
+            });
+        }));
+        // The last console of a source stays: a source always has one.
+        if count > 1 {
+            let delete_panel = panel.clone();
+            let delete_source = source.clone();
+            let delete_path = path.clone();
+            entries.push(MenuEntry::new("Delete Console", move |window, cx| {
+                let _ = delete_panel.update(cx, |panel, cx| {
+                    panel.delete_console(delete_source.clone(), delete_path.clone(), window, cx)
+                });
+            }));
+        }
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
         workspace.update(cx, |workspace, cx| {
             workspace.show_menu(position, entries, cx)
         });
+    }
+
+    /// Writes the text of the open console at `path` back to its file, before the file
+    /// moves or goes, so that closing its tab writes nothing to the old name again.
+    fn save_console_text(&self, path: &Path, cx: &mut Context<Self>) -> Result<(), String> {
+        let Some(view) = self.console_view(path, cx) else {
+            return Ok(());
+        };
+        match view.update(cx, |view, cx| view.save_blocking(cx)) {
+            Some(error) => Err(format!("The console is not saved: {error}")),
+            None => Ok(()),
+        }
+    }
+
+    /// The editor of an open console file, when the window has its tab.
+    fn console_view(&self, path: &Path, cx: &App) -> Option<Entity<EditorView>> {
+        self.workspace.upgrade().and_then(|workspace| {
+            workspace
+                .read(cx)
+                .view_of(path)
+                .and_then(|view| view.downcast::<EditorView>().ok())
+        })
+    }
+
+    /// The reason a console cannot move or go now: a transaction of its database still waits
+    /// for Commit or Rollback.
+    fn console_busy(&self, source: &SourceId, path: &Path) -> Option<String> {
+        let database = self.console_database_of(path);
+        let target = self.database_target(source, database.as_deref());
+        (self.pending_count_in(source, target.as_deref()) > 0)
+            .then(|| "The console has a transaction to commit or roll back first.".to_owned())
+    }
+
+    /// Opens the Rename Console window over the console at `path`, as the menu of the
+    /// consoles offers it.
+    fn show_rename_console(&mut self, source: SourceId, path: PathBuf, cx: &mut Context<Self>) {
+        let title = console_name(&path);
+        let panel = cx.weak_entity();
+        let on_rename: OnConsoleRename = Arc::new(move |name, _window, cx| {
+            panel
+                .update(cx, |panel, cx| {
+                    panel.rename_console_to(&source, &path, &name, cx)
+                })
+                .unwrap_or_else(|_| Err("The Database window is gone.".to_owned()))
+        });
+        self.show_modal_later(cx, move |_panel, workspace, window, cx| {
+            RenameConsoleModal::show(title, on_rename, workspace, window, cx);
+        });
+    }
+
+    /// Renames the console at `old` to `new_name` without the `.sql` and moves its tab to
+    /// the new file.
+    fn rename_console_to(
+        &mut self,
+        source: &SourceId,
+        old: &Path,
+        new_name: &str,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if let Some(reason) = self.console_busy(source, old) {
+            return Err(reason);
+        }
+        self.save_console_text(old, cx)?;
+        let new_path = database::rename_console_file(&self.state_dir, source, old, new_name)
+            .map_err(|error| error.to_string())?;
+        // The same name keeps the file and its tab where they are.
+        if new_path == old {
+            return Ok(());
+        }
+        if let Some(database) = self.console_databases.remove(old) {
+            self.console_databases.insert(new_path.clone(), database);
+        }
+        if self
+            .active_consoles
+            .get(source)
+            .is_some_and(|path| path == old)
+        {
+            self.active_consoles
+                .insert(source.clone(), new_path.clone());
+        }
+        // The bar of the new tab registers itself once the tab is drawn.
+        self.sql_views.remove(old);
+        if let Some(handle) = self.window {
+            let closing = old.to_path_buf();
+            let opening = new_path.clone();
+            cx.defer(move |cx| {
+                handle
+                    .update(cx, |workspace, window, cx| {
+                        workspace.close_tab_of(&closing, window, cx);
+                        workspace.open_file(opening, window, cx);
+                    })
+                    .ok();
+            });
+        }
+        self.status = Some(format!(
+            "The console of {} is renamed to {}.",
+            self.source_title(source),
+            console_name(&new_path)
+        ));
+        self.refresh_sql_bars(cx);
+        cx.notify();
+        Ok(())
+    }
+
+    /// Copies the console at `path` under the next free name, keeps its database and opens
+    /// the copy in a tab.
+    fn duplicate_console(
+        &mut self,
+        source: SourceId,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(error) = self.save_console_text(&path, cx) {
+            self.status = Some(error);
+            cx.notify();
+            return;
+        }
+        let copy = match database::duplicate_console_file(&self.state_dir, &source, &path) {
+            Ok(copy) => copy,
+            Err(error) => {
+                self.status = Some(format!("The console is not duplicated: {error}"));
+                cx.notify();
+                return;
+            }
+        };
+        if let Some(database) = self.console_database_of(&path) {
+            self.console_databases.insert(copy.clone(), database);
+        }
+        self.status = Some(format!(
+            "The console is duplicated as {}.",
+            console_name(&copy)
+        ));
+        self.open_console_tab(source, copy, window, cx);
+        cx.notify();
+    }
+
+    /// Deletes the console at `path` and opens the console the source keeps, which is the
+    /// first one left.
+    fn delete_console(
+        &mut self,
+        source: SourceId,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(reason) = self.console_busy(&source, &path) {
+            self.status = Some(reason);
+            cx.notify();
+            return;
+        }
+        if let Err(error) = self.save_console_text(&path, cx) {
+            self.status = Some(error);
+            cx.notify();
+            return;
+        }
+        if let Err(error) = database::delete_console_file(&self.state_dir, &source, &path) {
+            self.status = Some(format!("The console is not deleted: {error}"));
+            cx.notify();
+            return;
+        }
+        self.console_databases.remove(&path);
+        self.sql_views.remove(&path);
+        if let Some(handle) = self.window {
+            let closing = path.clone();
+            cx.defer(move |cx| {
+                handle
+                    .update(cx, |workspace, window, cx| {
+                        workspace.close_tab_of(&closing, window, cx)
+                    })
+                    .ok();
+            });
+        }
+        match database::list_consoles(&self.state_dir, &source).first() {
+            Some(next) => {
+                let next_path = next.path.clone();
+                self.active_consoles
+                    .insert(source.clone(), next_path.clone());
+                self.open_console_tab(source, next_path, window, cx);
+            }
+            None => {
+                self.active_consoles.remove(&source);
+            }
+        }
+        self.status = Some("The console is deleted.".to_owned());
+        self.refresh_sql_bars(cx);
+        cx.notify();
     }
 
     /// The console entries of the context menu of a source or a table: the console of the
@@ -6612,6 +7724,143 @@ impl DatabasePanel {
         self.insert_in_console(&source, &sql, window, cx);
     }
 
+    /// Opens the list of SQL snippets over the SQL file at `position`. A snippet is expanded
+    /// with the dialect of the source and the table the tree selects, and lands at the caret
+    /// of the file.
+    fn show_snippets_menu(
+        &mut self,
+        source: SourceId,
+        path: PathBuf,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let dialect = self.dialect_of(&source);
+        let table = self
+            .selected_table()
+            .and_then(|(selected, table, _)| (selected == source).then_some(table));
+        let entries: Vec<MenuEntry> = database::builtin_snippets()
+            .iter()
+            .map(|snippet| {
+                let text = database::expand_snippet(snippet, dialect, table.as_ref());
+                let target = path.clone();
+                let panel = cx.entity();
+                MenuEntry::new(
+                    format!("{} — {}", snippet.abbr, snippet.title),
+                    move |window, cx| {
+                        panel.update(cx, |panel, cx| {
+                            panel.insert_snippet_at_caret(&target, &text, window, cx)
+                        });
+                    },
+                )
+            })
+            .collect();
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        workspace.update(cx, |workspace, cx| {
+            workspace.show_menu(position, entries, cx)
+        });
+    }
+
+    /// Puts the text of a snippet into the SQL file at the caret, as one edit of its undo.
+    fn insert_snippet_at_caret(
+        &mut self,
+        path: &Path,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(view) = self.console_view(path, cx) else {
+            return;
+        };
+        view.update(cx, |view, cx| {
+            let caret = view.caret().0;
+            view.replace_text(caret..caret, text, cx);
+        });
+        window.focus(&view.read(cx).focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// Opens the Saved Queries window over a SQL file: the selection or the whole text of
+    /// its editor waits there for a name, and the dialect of the source stays with the
+    /// query. A query of the library lands at the caret or runs against the source.
+    fn open_saved_queries(
+        &mut self,
+        source: SourceId,
+        path: PathBuf,
+        view: WeakEntity<EditorView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dialect = self.dialect_name(&source);
+        let draft = view.upgrade().and_then(|view| {
+            let selection = view.read(cx).selected_text();
+            selection.or_else(|| view.read(cx).text())
+        });
+        let state_dir = self.state_dir.clone();
+        let panel = cx.entity();
+        let target = path.clone();
+        let query_source = source.clone();
+        let on_action: OnBookmark = Arc::new(move |action, window, cx| {
+            panel.update(cx, |panel, cx| match action {
+                BookmarkAction::Insert(sql) => {
+                    panel.insert_snippet_at_caret(&target, &sql, window, cx)
+                }
+                BookmarkAction::Execute(sql) => {
+                    let database = panel.console_database_of(&target);
+                    let rows = panel.effective_console_rows(cx);
+                    panel.run_sql_in(query_source.clone(), database, sql, rows, cx);
+                }
+            });
+        });
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        workspace.update(cx, |workspace, cx| {
+            SavedQueriesModal::show(
+                state_dir,
+                draft,
+                Some(dialect),
+                on_action,
+                workspace,
+                window,
+                cx,
+            )
+        });
+    }
+
+    /// The dialect of a source as the Saved Queries library keeps it with a query.
+    fn dialect_name(&self, source: &SourceId) -> String {
+        match self.dialect_of(source) {
+            Dialect::H2 => "H2",
+            Dialect::PostgreSql => "PostgreSql",
+            Dialect::MySql => "MySql",
+            Dialect::MariaDb => "MariaDb",
+            Dialect::Sqlite => "Sqlite",
+            Dialect::Oracle => "Oracle",
+            Dialect::SqlServer => "SqlServer",
+        }
+        .to_owned()
+    }
+
+    /// Adds generated statements to the console of a source and shows it, recording the
+    /// database they were generated for so the bar over the console names it.
+    fn insert_statements_in_console(
+        &mut self,
+        source: SourceId,
+        database: Option<String>,
+        sql: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(database) = database.filter(|name| !name.trim().is_empty()) {
+            let path = database::console_path(&self.state_dir, &source);
+            self.console_databases.insert(path, database);
+        }
+        self.insert_in_console(&source, sql, window, cx);
+        self.refresh_sql_bars(cx);
+    }
+
     /// Adds a statement to the console file of a source and shows the console. An open tab
     /// takes the statement as one edit, so its unsaved text stays and undo takes the
     /// statement back; a closed console takes it on disk and opens on it.
@@ -6679,6 +7928,70 @@ impl DatabasePanel {
             self.source_title(source)
         ));
         cx.notify();
+    }
+
+    /// The keyword of the first statement of `text` that would change a read-only source, or
+    /// `None` when the source may be changed or its statements only read.
+    fn read_only_verb(&self, source: &SourceId, text: &str) -> Option<&'static str> {
+        if !self.safety_for(source).read_only {
+            return None;
+        }
+        database::split_statements(text)
+            .iter()
+            .find_map(|statement| database::is_mutating_statement(statement))
+    }
+
+    /// Holds a run of a read-only source back and opens the question: nothing goes to the
+    /// database before the user allows it.
+    #[allow(clippy::too_many_arguments)]
+    fn ask_read_only(
+        &mut self,
+        source: SourceId,
+        database: Option<String>,
+        text: String,
+        max_rows: Option<usize>,
+        stop_on_error: bool,
+        verb: &'static str,
+        cx: &mut Context<Self>,
+    ) {
+        self.read_only_ask = Some(ReadOnlyAsk {
+            source,
+            database,
+            text,
+            max_rows,
+            stop_on_error,
+            verb,
+        });
+        self.show_modal_later(cx, |panel, workspace, window, cx| {
+            ConfirmReadOnlyModal::show(panel, workspace, window, cx)
+        });
+        cx.notify();
+    }
+
+    /// Runs the statements of a read-only source once the user allowed them.
+    pub(crate) fn confirm_read_only(&mut self, cx: &mut Context<Self>) {
+        let Some(ask) = self.read_only_ask.take() else {
+            return;
+        };
+        self.start_queue(
+            ask.source,
+            ask.database.as_deref(),
+            ask.text,
+            ask.max_rows,
+            ask.stop_on_error,
+            false,
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Drops the run of a read-only source: nothing goes to the database.
+    pub(crate) fn cancel_read_only(&mut self, cx: &mut Context<Self>) {
+        if self.read_only_ask.take().is_some() {
+            // A run replaces the queue of the one before it, as its allowed run would.
+            self.queue.clear();
+            cx.notify();
+        }
     }
 
     /// Asks whether a destructive action of the tree goes ahead. Nothing is sent before the
@@ -7509,7 +8822,8 @@ impl DatabasePanel {
                 text,
                 max_rows,
                 stop_on_error,
-            } => self.start_queue_in(id, database, text, max_rows, stop_on_error, cx),
+                guard,
+            } => self.start_queue(id, database, text, max_rows, stop_on_error, guard, cx),
         }
     }
 
@@ -7853,11 +9167,17 @@ impl DatabasePanel {
             on_chevron
         });
         let element = tree_row_placed(row, placement, chevron, theme);
-        // The state of the connection is the mark at the right edge of a source.
+        // The state of the connection is the mark at the right edge of a source, and the
+        // marks before it name the color of its tag and its read-only flag.
         let element = match &entry.action {
             database_tree::Action::Source(source) if entry.kind == database_tree::Kind::Source => {
                 let connected = self.sessions.contains_key(source);
-                element.child(
+                let marks = safety_badge(
+                    self.safety_for(source),
+                    &format!("database-source-{source}"),
+                    theme,
+                );
+                element.children(marks).child(
                     div()
                         .ml(px(SPACE_XS))
                         .flex_none()
@@ -8160,9 +9480,15 @@ impl DatabasePanel {
                 }
                 return;
             }
-            database_tree::Action::Fold(database_tree::Fold::Schema { source, schema }) => {
+            database_tree::Action::Database { source, database } => {
                 self.select(source.clone(), cx);
-                self.schema_node_menu(source.clone(), schema.clone(), position, cx);
+                self.database_node_menu(source.clone(), database.clone(), position, cx);
+                return;
+            }
+            database_tree::Action::Fold(database_tree::Fold::Schema { source, schema }) => {
+                let database = database_before_row(&rows, index, source);
+                self.select(source.clone(), cx);
+                self.schema_node_menu(source.clone(), database, schema.clone(), position, cx);
                 return;
             }
             database_tree::Action::Table {
@@ -8187,10 +9513,11 @@ impl DatabasePanel {
     }
 
     /// The menu of a schema node: its rename and its drop, each with the statement the form
-    /// previews before anything runs.
+    /// previews before anything runs, and the diagram and the compare of its tables.
     fn schema_node_menu(
         &mut self,
         source: SourceId,
+        database: Option<String>,
         schema: String,
         position: Point<Pixels>,
         cx: &mut Context<Self>,
@@ -8203,6 +9530,13 @@ impl DatabasePanel {
         let rename_source = source.clone();
         let rename_schema = schema.clone();
         let drop = panel;
+        let diagram = cx.entity();
+        let diagram_source = source.clone();
+        let diagram_database = database.clone();
+        let diagram_schema = schema.clone();
+        let compare = cx.entity();
+        let compare_source = source.clone();
+        let compare_database = database;
         let entries = vec![
             MenuEntry::new("Rename Schema…", move |_, cx| {
                 rename.update(cx, |panel, cx| {
@@ -8219,6 +9553,69 @@ impl DatabasePanel {
             MenuEntry::new("Drop Schema…", move |_, cx| {
                 drop.update(cx, |panel, cx| {
                     panel.open_manage(source.clone(), ManageKind::DropSchema, schema.clone(), cx)
+                });
+            }),
+            MenuEntry::separator(),
+            MenuEntry::new("Show Diagram…", move |window, cx| {
+                diagram.update(cx, |panel, cx| {
+                    panel.show_schema_diagram(
+                        diagram_source.clone(),
+                        diagram_database.clone(),
+                        Some(diagram_schema.clone()),
+                        window,
+                        cx,
+                    )
+                });
+            }),
+            MenuEntry::new("Compare Schema With…", move |window, cx| {
+                compare.update(cx, |panel, cx| {
+                    panel.open_compare(compare_source.clone(), compare_database.clone(), window, cx)
+                });
+            }),
+        ];
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        workspace.update(cx, |workspace, cx| {
+            workspace.show_menu(position, entries, cx)
+        });
+    }
+
+    /// The menu of a database node: the diagram of all its tables and the compare of its
+    /// schema.
+    fn database_node_menu(
+        &mut self,
+        source: SourceId,
+        database: String,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let diagram = cx.entity();
+        let diagram_source = source.clone();
+        let diagram_database = database.clone();
+        let compare = cx.entity();
+        let compare_source = source;
+        let compare_database = database;
+        let entries = vec![
+            MenuEntry::new("Show Diagram…", move |window, cx| {
+                diagram.update(cx, |panel, cx| {
+                    panel.show_schema_diagram(
+                        diagram_source.clone(),
+                        Some(diagram_database.clone()),
+                        None,
+                        window,
+                        cx,
+                    )
+                });
+            }),
+            MenuEntry::new("Compare Schema With…", move |window, cx| {
+                compare.update(cx, |panel, cx| {
+                    panel.open_compare(
+                        compare_source.clone(),
+                        Some(compare_database.clone()),
+                        window,
+                        cx,
+                    )
                 });
             }),
         ];
@@ -8364,6 +9761,14 @@ impl DatabasePanel {
         cx.notify();
     }
 
+    /// Opens the filter of the result with `text` in it and shows the rows that hold it. The
+    /// top value of the statistics window comes here.
+    fn filter_result_by_value(&mut self, text: String, cx: &mut Context<Self>) {
+        self.result_filter = TextField::from_text(text);
+        self.result_filter_open = true;
+        cx.notify();
+    }
+
     /// The field over the result while its filter is open: its text hides the rows that do
     /// not hold it.
     fn result_filter_row(&self, theme: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -8440,10 +9845,11 @@ impl DatabasePanel {
         let line = values.iter().map(value_text).collect::<Vec<_>>().join("\t");
         let json = row_json(result, values);
         let condition = where_condition(self.dialect_of(&tab.source), &found.name, value);
+        let tab_id = tab.id;
         let name = found.name.clone();
         let workspace = self.workspace.clone();
         let opening = value.clone();
-        let entries = vec![
+        let mut entries = vec![
             MenuEntry::new("Copy Cell", move |_, cx| {
                 cx.write_to_clipboard(ui_kit::ClipboardItem::new_string(cell.clone()));
             }),
@@ -8471,12 +9877,84 @@ impl DatabasePanel {
                 }
             }),
         ];
+        // The whole result, or the row of the cell, as the text of a file: the copies of
+        // DataGrip that put a CSV, a TSV, a Markdown table or INSERT statements on the
+        // clipboard. The rows stay the whole result, as the Export form writes them.
+        let panel = cx.entity();
+        let mut copies = Vec::new();
+        for format in [
+            ExportFormat::Csv,
+            ExportFormat::Tsv,
+            ExportFormat::Markdown,
+            ExportFormat::SqlInsert,
+        ] {
+            let copy_panel = panel.clone();
+            copies.push(MenuEntry::new(
+                format!("Copy as {}", format.title()),
+                move |_, cx| {
+                    copy_panel.update(cx, |panel, cx| panel.copy_result_as(tab_id, format, cx));
+                },
+            ));
+        }
+        entries.push(MenuEntry::separator());
+        entries.push(MenuEntry::submenu("Copy As", copies));
+        // The statistics of the whole column of the result: the values are those the
+        // console already has, and a top value filters the grid in one click.
+        if let Some(entry) = self.result_stats_entry(column, cx) {
+            entries.push(MenuEntry::separator());
+            entries.push(entry);
+        }
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
         workspace.update(cx, |workspace, cx| {
             workspace.show_menu(position, entries, cx)
         });
+    }
+
+    /// The menu of the header of a column of the result: the statistics of the column over
+    /// the rows the console already has.
+    fn result_header_menu(
+        &mut self,
+        column: usize,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self.result_stats_entry(column, cx) else {
+            return;
+        };
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        workspace.update(cx, |workspace, cx| {
+            workspace.show_menu(position, vec![entry], cx)
+        });
+    }
+
+    /// The Column Statistics row of the menus of the result: the profile of a column of the
+    /// active result, and the filter a top value writes into the filter of the grid.
+    fn result_stats_entry(&mut self, column: usize, cx: &mut Context<Self>) -> Option<MenuEntry> {
+        let profile = {
+            let result = self.active()?.result.as_ref()?;
+            database::compute_column_stats_from_result(result, column)?
+        };
+        let stats_workspace = self.workspace.clone();
+        let stats_panel = cx.entity();
+        Some(MenuEntry::new("Column Statistics…", move |window, cx| {
+            let Some(workspace) = stats_workspace.upgrade() else {
+                return;
+            };
+            let filter_panel = stats_panel.clone();
+            let on_filter: StatsFilter = Arc::new(move |text, _is_null, _window, cx| {
+                filter_panel.update(cx, |panel, cx| {
+                    panel.filter_result_by_value(text.clone(), cx)
+                });
+            });
+            let profile = profile.clone();
+            workspace.update(cx, |workspace, cx| {
+                ColumnStatsModal::show(profile.clone(), Some(on_filter), workspace, window, cx)
+            });
+        }))
     }
 
     /// Shows the whole value of a cell of the result, as a double click on it does.
@@ -8857,7 +10335,7 @@ impl DatabasePanel {
     fn console_toolbar(
         &mut self,
         theme: &Theme,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut bar = div()
@@ -9048,6 +10526,57 @@ impl DatabasePanel {
                     }),
                 ),
             );
+            // The result group: the grid of the statement is turned, so a row of many
+            // columns is read down the window as a row of many rows.
+            bar = bar.child(bar_separator(theme));
+            bar = bar.child(
+                icon_button(
+                    "database-result-transpose",
+                    "general/compare",
+                    "Transpose Result Table",
+                    None,
+                    theme,
+                )
+                .debug_selector(|| "database-result-transpose".to_owned())
+                .when(self.result_transpose, |this| this.bg(theme.selection))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.result_transpose = !this.result_transpose;
+                    this.selected_cell = None;
+                    cx.notify();
+                })),
+            );
+            // Compare Results… needs two results to compare: the active one and the other
+            // tab of the console.
+            let comparable = self.results_with_rows() >= 2;
+            let compare = icon_button(
+                "database-result-compare",
+                "general/diff",
+                "Compare Result Sets",
+                None,
+                theme,
+            )
+            .debug_selector(|| "database-result-compare".to_owned());
+            bar = bar.child(if comparable {
+                compare
+                    .on_click(cx.listener(|this, _, window, cx| this.compare_results(window, cx)))
+            } else {
+                compare.opacity(0.4)
+            });
+            // The rows a statement reads at a time, beside the grid it fills: the default
+            // of the settings, a smaller page, or every row of the answer.
+            bar = bar.child(
+                toolbar_dropdown(
+                    "database-result-limit",
+                    None,
+                    self.result_limit_label(cx),
+                    theme,
+                )
+                .debug_selector(|| "database-result-limit".to_owned())
+                .tooltip(|_, cx| tooltip("Max Rows per Query", None, cx))
+                .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                    this.show_result_limit_menu(event.position(), cx)
+                })),
+            );
 
             // What the statements run against, at the right edge, as DataGrip names it.
             if let Some(job) = &self.export {
@@ -9074,7 +10603,6 @@ impl DatabasePanel {
         } else {
             bar = bar.child(div().flex_1());
         }
-        let _ = window;
         bar.into_any_element()
     }
 
@@ -9126,10 +10654,18 @@ impl DatabasePanel {
                     .text_color(theme.text)
                     .child(target),
             )
+            .children(safety_badge(
+                self.safety_for(source),
+                "database-console",
+                theme,
+            ))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                    let database = this.console_database_for_source(&badge_source);
+                    let database = this.console_database_for_source(&badge_source).or_else(|| {
+                        let database = this.default_database_for(&badge_source);
+                        (!database.is_empty()).then_some(database)
+                    });
                     this.schema_menu_in(badge_source.clone(), database, event.position, cx)
                 }),
             )
@@ -9727,54 +11263,65 @@ impl DatabasePanel {
                 .child(footer)
                 .into_any_element();
         }
-        let mut header = div()
-            .flex()
-            .flex_none()
-            .h(px(CONTROL_HEIGHT))
-            .bg(theme.tab_selected);
-        for (column, found) in result.columns.iter().enumerate() {
-            let arrow = match self.sort {
-                Some((sorted, true)) if sorted == column => " ▲",
-                Some((sorted, false)) if sorted == column => " ▼",
-                _ => "",
-            };
-            let title = format!("{}{arrow}", found.name);
+        let selected = self.selected_cell;
+        let visible: Vec<usize> = result
+            .rows
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row_matches(row, &filter))
+            .map(|(index, _)| index)
+            .collect();
+        let (header, body) = if self.result_transpose {
+            // The turned grid: the columns of the result stand in the first column, and the
+            // rows of the result are its columns, as Transpose in the data tab reads them.
+            let mut header = div()
+                .flex()
+                .flex_none()
+                .h(px(CONTROL_HEIGHT))
+                .bg(theme.tab_selected);
             header = header.child(
                 div()
-                    .id(("database-head", column))
+                    .id("database-result-transposed-head-0")
+                    .debug_selector(|| "database-result-transposed-head-0".to_owned())
                     .w(px(CELL_WIDTH))
                     .flex_none()
                     .px(px(SPACE_S))
                     .overflow_hidden()
                     .border_r_1()
                     .border_color(theme.border)
-                    .cursor_pointer()
-                    .child(title)
-                    .on_click(cx.listener(move |this, _, _, cx| this.sort_by(column, cx))),
+                    .child("Column"),
             );
-        }
-        let selected = self.selected_cell;
-        let widths = result.columns.len() as f32 * CELL_WIDTH;
-        let mut body = div()
-            .id("database-result-body")
-            .flex()
-            .flex_col()
-            .min_w(px(widths));
-        for (row_index, row) in result.rows.iter().enumerate() {
-            if !row_matches(row, &filter) {
-                continue;
+            for row_index in &visible {
+                header = header.child(
+                    div()
+                        .id(("database-result-transposed-head", *row_index))
+                        .debug_selector(move || {
+                            format!("database-result-transposed-head-{}", row_index + 1)
+                        })
+                        .w(px(CELL_WIDTH))
+                        .flex_none()
+                        .px(px(SPACE_S))
+                        .overflow_hidden()
+                        .border_r_1()
+                        .border_color(theme.border)
+                        .child(format!("Row {}", row_index + 1)),
+                );
             }
-            let mut line = div()
+            let widths = (visible.len() + 1) as f32 * CELL_WIDTH;
+            let mut body = div()
+                .id("database-result-body")
                 .flex()
-                .flex_none()
-                .when(row_index % 2 == 1, |this| this.bg(theme.hover.opacity(0.3)));
-            for (column, value) in row.iter().enumerate() {
-                let is_selected = selected == Some((row_index, column));
-                let text = value_text(value);
+                .flex_col()
+                .min_w(px(widths));
+            for (column, found) in result.columns.iter().enumerate() {
+                let mut line = div()
+                    .flex()
+                    .flex_none()
+                    .when(column % 2 == 1, |this| this.bg(theme.hover.opacity(0.3)));
                 line = line.child(
                     div()
-                        .id(("database-cell", row_index * result.columns.len() + column))
-                        .debug_selector(move || format!("database-cell-{row_index}-{column}"))
+                        .id(("database-result-transposed-name", column))
+                        .debug_selector(move || format!("database-result-transposed-name-{column}"))
                         .w(px(CELL_WIDTH))
                         .flex_none()
                         .px(px(SPACE_S))
@@ -9783,30 +11330,145 @@ impl DatabasePanel {
                         .border_r_1()
                         .border_b_1()
                         .border_color(theme.border)
-                        .when(is_selected, |this| this.bg(theme.selection))
-                        .when(matches!(value, Value::Null), |this| {
-                            this.text_color(theme.text_muted).italic()
-                        })
+                        .bg(theme.tab_selected)
+                        .child(found.name.clone()),
+                );
+                for row_index in &visible {
+                    let (row_index, column) = (*row_index, column);
+                    let value = result.rows.get(row_index).and_then(|row| row.get(column));
+                    let is_selected = selected == Some((row_index, column));
+                    let text = value.map(value_text).unwrap_or_default();
+                    line = line.child(
+                        div()
+                            .id((
+                                "database-result-transposed-cell",
+                                column * result.rows.len() + row_index,
+                            ))
+                            .debug_selector(move || {
+                                format!("database-result-transposed-cell-{column}-{row_index}")
+                            })
+                            .w(px(CELL_WIDTH))
+                            .flex_none()
+                            .px(px(SPACE_S))
+                            .py(px(SPACE_XS))
+                            .overflow_hidden()
+                            .border_r_1()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .when(is_selected, |this| this.bg(theme.selection))
+                            .when(matches!(value, Some(Value::Null)), |this| {
+                                this.text_color(theme.text_muted).italic()
+                            })
+                            .cursor_pointer()
+                            .child(text)
+                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                this.selected_cell = Some((row_index, column));
+                                if event.click_count() >= 2 {
+                                    this.show_value_viewer(row_index, column, window, cx);
+                                }
+                                cx.notify();
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                    this.selected_cell = Some((row_index, column));
+                                    this.result_cell_menu(row_index, column, event.position, cx);
+                                }),
+                            ),
+                    );
+                }
+                body = body.child(line);
+            }
+            (header, body)
+        } else {
+            let mut header = div()
+                .flex()
+                .flex_none()
+                .h(px(CONTROL_HEIGHT))
+                .bg(theme.tab_selected);
+            for (column, found) in result.columns.iter().enumerate() {
+                let arrow = match self.sort {
+                    Some((sorted, true)) if sorted == column => " ▲",
+                    Some((sorted, false)) if sorted == column => " ▼",
+                    _ => "",
+                };
+                let title = format!("{}{arrow}", found.name);
+                header = header.child(
+                    div()
+                        .id(("database-head", column))
+                        .debug_selector(move || format!("database-result-head-{column}"))
+                        .w(px(CELL_WIDTH))
+                        .flex_none()
+                        .px(px(SPACE_S))
+                        .overflow_hidden()
+                        .border_r_1()
+                        .border_color(theme.border)
                         .cursor_pointer()
-                        .child(text)
-                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                            this.selected_cell = Some((row_index, column));
-                            if event.click_count() >= 2 {
-                                this.show_value_viewer(row_index, column, window, cx);
-                            }
-                            cx.notify();
-                        }))
+                        .child(title)
+                        .on_click(cx.listener(move |this, _, _, cx| this.sort_by(column, cx)))
                         .on_mouse_down(
                             MouseButton::Right,
                             cx.listener(move |this, event: &MouseDownEvent, _, cx| {
-                                this.selected_cell = Some((row_index, column));
-                                this.result_cell_menu(row_index, column, event.position, cx);
+                                this.result_header_menu(column, event.position, cx)
                             }),
                         ),
                 );
             }
-            body = body.child(line);
-        }
+            let widths = result.columns.len() as f32 * CELL_WIDTH;
+            let mut body = div()
+                .id("database-result-body")
+                .flex()
+                .flex_col()
+                .min_w(px(widths));
+            for (row_index, row) in result.rows.iter().enumerate() {
+                if !row_matches(row, &filter) {
+                    continue;
+                }
+                let mut line = div()
+                    .flex()
+                    .flex_none()
+                    .when(row_index % 2 == 1, |this| this.bg(theme.hover.opacity(0.3)));
+                for (column, value) in row.iter().enumerate() {
+                    let is_selected = selected == Some((row_index, column));
+                    let text = value_text(value);
+                    line = line.child(
+                        div()
+                            .id(("database-cell", row_index * result.columns.len() + column))
+                            .debug_selector(move || format!("database-cell-{row_index}-{column}"))
+                            .w(px(CELL_WIDTH))
+                            .flex_none()
+                            .px(px(SPACE_S))
+                            .py(px(SPACE_XS))
+                            .overflow_hidden()
+                            .border_r_1()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .when(is_selected, |this| this.bg(theme.selection))
+                            .when(matches!(value, Value::Null), |this| {
+                                this.text_color(theme.text_muted).italic()
+                            })
+                            .cursor_pointer()
+                            .child(text)
+                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                this.selected_cell = Some((row_index, column));
+                                if event.click_count() >= 2 {
+                                    this.show_value_viewer(row_index, column, window, cx);
+                                }
+                                cx.notify();
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                                    this.selected_cell = Some((row_index, column));
+                                    this.result_cell_menu(row_index, column, event.position, cx);
+                                }),
+                            ),
+                    );
+                }
+                body = body.child(line);
+            }
+            (header, body)
+        };
         let grid = scrollable(
             "database-result",
             &self.result_scroll,
@@ -10171,6 +11833,22 @@ impl DatabasePanel {
                     .child(status.clone()),
             );
         }
+        // Go to Object searches the tables, the views and the columns of every source the
+        // tree loaded, as Quick Definition searches the files of the project. The row of
+        // the window keeps it wide enough, whatever the width of the tree.
+        let go_to = icon_button(
+            "database-go-to-object",
+            "general/search",
+            "Go to Table or Object",
+            None,
+            theme,
+        )
+        .debug_selector(|| "database-go-to-object".to_owned());
+        bar = bar.child(if self.sources.is_empty() {
+            go_to.opacity(0.4)
+        } else {
+            go_to.on_click(cx.listener(|this, _, window, cx| this.go_to_object(window, cx)))
+        });
         let copy_ready = self.copy_ready();
         let copy_cell = icon_button(
             "database-copy-cell",
@@ -10638,19 +12316,26 @@ fn sql_file_bar(
     let view = cx.entity().downgrade();
     let bar_path = path.to_path_buf();
     panel.update(cx, |panel, _| {
-        panel.sql_views.insert(bar_path, view);
+        panel.sql_views.insert(bar_path, view.clone());
     });
     let theme = *cx.global::<Theme>();
     let target = path.to_path_buf();
-    let (source, source_label, running, manual, schemas, schema, database, databases) = panel
-        .read_with(cx, |panel, _| {
+    let (source, source_label, running, manual, schemas, schema, database, databases, safety) =
+        panel.read_with(cx, |panel, _| {
             let source = console_source
                 .clone()
                 .or_else(|| panel.file_sources.get(path).cloned());
             let label = source
                 .as_ref()
                 .map_or_else(|| "No data source".to_owned(), |id| panel.source_title(id));
-            let database = panel.console_database_of(path);
+            // The database the file runs against: the one picked for it, or the one the
+            // source names, so the row always shows where the statements go.
+            let database = source.as_ref().and_then(|id| {
+                panel.console_database_of(path).or_else(|| {
+                    let database = panel.default_database_for(id);
+                    (!database.trim().is_empty()).then_some(database)
+                })
+            });
             let running = source.as_ref().is_some_and(|id| {
                 panel
                     .query_ids
@@ -10670,8 +12355,12 @@ fn sql_file_bar(
                 .as_ref()
                 .map(|id| panel.available_databases(id))
                 .unwrap_or_default();
+            let safety = source
+                .as_ref()
+                .map(|id| panel.safety_for(id))
+                .unwrap_or_default();
             (
-                source, label, running, manual, schemas, schema, database, databases,
+                source, label, running, manual, schemas, schema, database, databases, safety,
             )
         });
     let mut bar = div()
@@ -10887,9 +12576,65 @@ fn sql_file_bar(
             })
         }
     });
+    bar = bar.child(bar_separator(&theme));
+    // The snippets of the console: a short abbreviation and the statement it stands for,
+    // filled with the table the tree selects.
+    let snippets = toolbar_dropdown(
+        "database-sql-snippets",
+        Some(icon_sized("general/newFile", TEXT_SMALL, &theme).into_any_element()),
+        "Snippets",
+        &theme,
+    )
+    .debug_selector(|| "database-sql-snippets".to_owned())
+    .tooltip(|_, cx| tooltip("SQL Snippets", None, cx));
+    bar = bar.child(match &source {
+        Some(source) => {
+            let panel = panel.clone();
+            let source = source.clone();
+            let path = target.clone();
+            snippets.on_click(move |event: &ClickEvent, _, cx: &mut App| {
+                panel.update(cx, |panel, cx| {
+                    panel.show_snippets_menu(source.clone(), path.clone(), event.position(), cx)
+                });
+            })
+        }
+        None => snippets.opacity(0.4),
+    });
+    // The library of saved queries: the query of the console is one name away from it, and
+    // a query of the library lands at the caret or runs against the source.
+    let bookmarks = toolbar_dropdown(
+        "database-sql-bookmarks",
+        Some(icon_sized("general/star", TEXT_SMALL, &theme).into_any_element()),
+        "Bookmarks",
+        &theme,
+    )
+    .debug_selector(|| "database-sql-bookmarks".to_owned())
+    .tooltip(|_, cx| tooltip("Saved Queries & Bookmarks", None, cx));
+    bar = bar.child(match &source {
+        Some(source) => {
+            let panel = panel.clone();
+            let source = source.clone();
+            let path = target.clone();
+            let editor = view.clone();
+            bookmarks.on_click(move |_: &ClickEvent, window, cx: &mut App| {
+                panel.update(cx, |panel, cx| {
+                    panel.open_saved_queries(
+                        source.clone(),
+                        path.clone(),
+                        editor.clone(),
+                        window,
+                        cx,
+                    )
+                });
+            })
+        }
+        None => bookmarks.opacity(0.4),
+    });
     bar = bar.child(div().flex_1());
     // The right end names what the statements run against: a console follows its source,
-    // a script of the project picks one.
+    // a script of the project picks one. The marks before the name say whether the source
+    // is an environment of the user's color and whether it is read-only.
+    bar = bar.children(safety_badge(safety, "database-sql", &theme));
     let is_console = console_source.is_some();
     if is_console && source.is_some() {
         let panel = panel.clone();
@@ -10929,8 +12674,9 @@ fn sql_file_bar(
             });
         })
     });
-    if is_console
-        && !databases.is_empty()
+    // The database the file runs against: any SQL file names it, not only a console, so a
+    // script of the project shows the database its statements go to.
+    if !databases.is_empty()
         && let Some(source) = &source
     {
         let panel = panel.clone();
@@ -10982,6 +12728,88 @@ fn console_name(path: &Path) -> String {
     }
 }
 
+/// The rows the limit dropdown of the console toolbar offers, besides the whole result.
+const RESULT_LIMITS: [usize; 4] = [100, 500, 1000, 5000];
+
+/// What Execute runs of a SQL file: the selection or the only part the caret offers, the
+/// parts the Choose Statement to Execute window asks about, or nothing.
+enum SqlExecution {
+    Run(String),
+    Choose(Vec<ExecutionScope>),
+    Empty,
+}
+
+/// The parts of a SQL file that Execute may run, read from the editor of the file or, with
+/// no tab open, from the file itself.
+fn sql_execution(path: &Path, view: Option<&Entity<EditorView>>, cx: &App) -> SqlExecution {
+    let Some(view) = view else {
+        // No tab of the file is open: the file still holds the statements the button runs,
+        // and the first one is the one the caret would stand in.
+        return std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| database::statement_at(&text, 0))
+            .map_or(SqlExecution::Empty, SqlExecution::Run);
+    };
+    // A selection is what the user asked for: it runs as it stands, without a question.
+    if let Some(text) = view.read(cx).selected_text() {
+        return SqlExecution::Run(text);
+    }
+    let Some(text) = view.read(cx).text() else {
+        return SqlExecution::Empty;
+    };
+    let (line, column) = view.read(cx).caret();
+    let caret = database::byte_offset_at(&text, line, column);
+    let mut candidates = database::execution_candidates(&text, caret);
+    if candidates.len() <= 1 {
+        return candidates
+            .pop()
+            .map_or(SqlExecution::Empty, |scope| SqlExecution::Run(scope.sql));
+    }
+    SqlExecution::Choose(candidates)
+}
+
+/// The marks a source carries into the tree, the badge of the console and the row above a
+/// SQL file: the strip of the color of its tag and the `RO` badge of a read-only one, as
+/// DataGrip marks an environment and a connection it protects. `selector` names the marks
+/// for the window tests; a source with no color and no flag adds nothing.
+fn safety_badge(safety: SourceSafety, selector: &str, theme: &Theme) -> Option<Div> {
+    if safety.color == SourceColor::Default && !safety.read_only {
+        return None;
+    }
+    let tag = format!("{selector}-tag");
+    let read_only = format!("{selector}-ro");
+    let mut badge = div().flex().flex_none().items_center().gap(px(SPACE_XS));
+    if let Some(hue) = crate::database_sources::tag_color(safety.color) {
+        badge = badge.child(
+            div()
+                .debug_selector(move || tag.clone())
+                .flex_none()
+                .w(px(2.))
+                .h(px(12.))
+                .rounded(px(1.))
+                .bg(hue),
+        );
+    }
+    if safety.read_only {
+        badge = badge.child(
+            div()
+                .debug_selector(move || read_only.clone())
+                .flex_none()
+                .h(px(14.))
+                .px(px(SPACE_XS))
+                .flex()
+                .items_center()
+                .rounded(px(2.))
+                .bg(theme.hover)
+                .font_family(MONO_FONT)
+                .text_size(px(TEXT_SMALL))
+                .text_color(theme.text_secondary)
+                .child("RO"),
+        );
+    }
+    Some(badge)
+}
+
 /// The thin line between the groups of the row above a SQL file.
 fn bar_separator(theme: &Theme) -> Div {
     div()
@@ -10992,11 +12820,13 @@ fn bar_separator(theme: &Theme) -> Div {
         .bg(theme.border)
 }
 
-/// Runs the selection or the statement at `line` of a `.sql` console or script. The
-/// answer is `false` when the file is not SQL, so another tool may take the key.
+/// Runs the selection or the statement at the caret of a `.sql` console or script, and
+/// asks which part of a text with more than one part to run, as Ctrl+Enter does in
+/// DataGrip. The answer is `false` when the file is not SQL, so another tool may take the
+/// key; `_line` is the line the editor reported, while the run reads the caret itself.
 pub(crate) fn run_line(
     view: &Entity<EditorView>,
-    line: usize,
+    _line: usize,
     workspace: &mut Workspace,
     window: &mut Window,
     cx: &mut Context<Workspace>,
@@ -11021,31 +12851,16 @@ pub(crate) fn run_line(
         }
         return false;
     };
-    // A run closes the completion list of the console, which would stay over the result.
-    view.update(cx, |view, cx| view.close_completion_list(cx));
-    let selection = view.read(cx).selected_text();
-    let text = selection.or_else(|| {
-        view.read(cx)
-            .text()
-            .and_then(|text| database::statement_at(&text, line))
-    });
     let dock = panel.read(cx).results_dock().unwrap_or(DATABASE_TOOL);
     workspace.show_tool(dock, window, cx);
     // The console keeps the focus: the next statement is typed where the last one was
     // written, as in a console that runs what its editor holds.
     let focus = view.read(cx).focus_handle(cx);
     window.focus(&focus, cx);
-    if let Some(text) = text {
-        let rows = cx
-            .try_global::<Settings>()
-            .map_or(workspace::DEFAULT_DATABASE_PAGE_ROWS, |settings| {
-                settings.database_page_rows
-            }) as usize;
-        let database = panel.read(cx).console_database_of(&path);
-        panel.update(cx, |panel, cx| {
-            panel.run_sql_in(source, database, text, Some(rows), cx)
-        });
-    }
+    let editor = view.clone();
+    panel.update(cx, |panel, cx| {
+        panel.execute_file_in(source, path, Some(editor), cx)
+    });
     true
 }
 
@@ -11150,13 +12965,24 @@ fn options_entries(cx: &mut App) -> Vec<MenuEntry> {
         return Vec::new();
     };
     let shown = panel.read(cx).show_system_schemas;
+    let toggle = panel.clone();
     let mut entry = MenuEntry::new("Show system schemas", move |_, cx| {
-        panel.update(cx, |panel, cx| panel.toggle_system_schemas(cx));
+        toggle.update(cx, |panel, cx| panel.toggle_system_schemas(cx));
     });
     if shown {
         entry = entry.icon("general/check");
     }
-    vec![entry]
+    let export = panel.clone();
+    vec![
+        entry,
+        MenuEntry::separator(),
+        MenuEntry::new("Export Data Sources…", move |_, cx| {
+            export.update(cx, |panel, cx| panel.export_sources(cx));
+        }),
+        MenuEntry::new("Import Data Sources…", move |_, cx| {
+            panel.update(cx, |panel, cx| panel.prompt_import_sources(cx));
+        }),
+    ]
 }
 
 fn driver_message(source: &Source) -> String {
@@ -11263,7 +13089,7 @@ fn row_json(result: &ResultSet, values: &[Value]) -> String {
 
 /// The condition of a cell for a WHERE clause: the name of its column, quoted by the
 /// product, and its value as a literal, or `IS NULL`.
-fn where_condition(dialect: Dialect, column: &str, value: &Value) -> String {
+pub(crate) fn where_condition(dialect: Dialect, column: &str, value: &Value) -> String {
     let name = dialect.quote_name(column);
     match value {
         Value::Null => format!("{name} IS NULL"),
@@ -11411,6 +13237,26 @@ fn rename_table_entry(panel: Entity<DatabasePanel>, source: SourceId, table: Tab
     })
     .shortcut("Shift+F6")
     .keys("shift-f6")
+}
+
+/// The database a schema row hangs below: the nearest database row above it, before the
+/// row of its source.
+fn database_before_row(
+    rows: &[database_tree::Entry],
+    index: usize,
+    source: &SourceId,
+) -> Option<String> {
+    for row in rows[..=index].iter().rev() {
+        match &row.action {
+            database_tree::Action::Source(_) => return None,
+            database_tree::Action::Database {
+                source: known,
+                database,
+            } if known == source => return Some(database.clone()),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The SQL Scripts group of the menu of a table or a view: the DDL and the statement
@@ -11607,6 +13453,176 @@ impl DatabasePanel {
         ));
         self.run_sql(source, text, None, cx);
         cx.notify();
+    }
+}
+
+/// The width of the question of a read-only source.
+const READ_ONLY_WIDTH: f32 = 520.;
+
+/// The question of a read-only source: a run that would change the data waits here, and
+/// `Execute Anyway` sends the statements the user already asked for. Nothing goes to the
+/// database before the answer.
+pub(crate) struct ConfirmReadOnlyModal {
+    panel: Entity<DatabasePanel>,
+    workspace: WeakEntity<Workspace>,
+    focus: FocusHandle,
+    /// The focus the window had when the window opened.
+    return_focus: Option<FocusHandle>,
+    _panel: Subscription,
+}
+
+impl ConfirmReadOnlyModal {
+    pub(crate) fn show(
+        panel: Entity<DatabasePanel>,
+        workspace: &mut Workspace,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) {
+        let weak = cx.weak_entity();
+        let return_focus = window.focused(cx);
+        let observed = panel.clone();
+        let view = cx.new(|cx| {
+            let subscription = cx.observe(&observed, |_, _, cx| cx.notify());
+            Self {
+                panel,
+                workspace: weak,
+                focus: cx.focus_handle(),
+                return_focus,
+                _panel: subscription,
+            }
+        });
+        let focus = view.read(cx).focus.clone();
+        workspace.show_overlay(view.into(), focus, window, cx);
+    }
+
+    fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace
+            .update(cx, |workspace, cx| workspace.dismiss(window, cx))
+            .ok();
+        if let Some(focus) = self.return_focus.take() {
+            window.focus(&focus, cx);
+        }
+    }
+
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.panel
+            .update(cx, |panel, cx| panel.cancel_read_only(cx));
+        self.dismiss(window, cx);
+    }
+
+    fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.panel
+            .update(cx, |panel, cx| panel.confirm_read_only(cx));
+        self.dismiss(window, cx);
+    }
+
+    fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event.keystroke.key.as_str() {
+            "escape" => {
+                self.close(window, cx);
+                cx.stop_propagation();
+            }
+            "enter" => {
+                self.confirm(window, cx);
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Render for ConfirmReadOnlyModal {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = *cx.global::<Theme>();
+        let Some(ask) = self.panel.read(cx).read_only_ask.clone() else {
+            cx.defer_in(window, |this, window, cx| this.dismiss(window, cx));
+            return div().into_any_element();
+        };
+        let name = self.panel.read(cx).source_title(&ask.source);
+        let detail = format!(
+            "The connection '{name}' is read-only. Statement '{}' may modify data.",
+            ask.verb
+        );
+        let body = div()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_S))
+            .child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text)
+                    .child(detail.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap(px(SPACE_S))
+                    .child(
+                        small_button("database-read-only-cancel", "Cancel", &theme)
+                            .debug_selector(|| "database-read-only-cancel".to_owned())
+                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx))),
+                    )
+                    .child(
+                        small_button("database-read-only-confirm", "Execute Anyway", &theme)
+                            .text_color(theme.stripe_error)
+                            .debug_selector(|| "database-read-only-confirm".to_owned())
+                            .on_click(cx.listener(|this, _, window, cx| this.confirm(window, cx))),
+                    ),
+            );
+        #[cfg(test)]
+        let body = body.child(bounds_probe("database-read-only-text", Some(detail.into())));
+        let shell = surface(&theme)
+            .id("database-read-only")
+            .debug_selector(|| "database-read-only".to_owned())
+            .key_context("DatabaseReadOnly")
+            .track_focus(&self.focus)
+            .text_size(px(UI_SIZE))
+            .text_color(theme.text)
+            .on_key_down(
+                cx.listener(|this, event: &KeyDownEvent, window, cx| this.key(event, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &workspace::Dismiss, window, cx| {
+                this.close(window, cx);
+                cx.stop_propagation();
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        let viewport = window.viewport_size();
+        let (view_width, view_height) = (f32::from(viewport.width), f32::from(viewport.height));
+        let width = READ_ONLY_WIDTH.min(view_width - 2. * DIALOG_PADDING);
+        let place = DialogPlace {
+            left: ((view_width - width) / 2.).max(0.),
+            top: (view_height * 0.3).max(0.),
+            width,
+            height: None,
+        };
+        let contents = div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .p(px(DIALOG_PADDING))
+            .child(body);
+        let close = cx.listener(|this, _: &ClickEvent, window, cx| this.close(window, cx));
+        dialog_window(
+            DialogSpec {
+                key: "database-read-only",
+                title: "Read-Only Data Source".into(),
+                extra: None,
+                place,
+                min: (360., 160.),
+            },
+            shell,
+            window,
+            cx,
+            close,
+            contents,
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, window, cx| this.close(window, cx)),
+        )
+        .into_any_element()
     }
 }
 

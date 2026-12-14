@@ -316,6 +316,10 @@ SELECT * FROM PETS;
     fs::write(&console, text).unwrap();
     open_path(cx, window, &console);
     press(cx, window, "ctrl-enter");
+    // Three statements offer the statement at the caret and the whole script: Enter takes
+    // the statement, which is the first row of the Choose Statement window.
+    press(cx, window, "enter");
+    draw(cx, window);
 
     wait_for_signal(cx, "the table of the statement in the tree", |cx| {
         panel

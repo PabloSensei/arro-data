@@ -123,6 +123,18 @@ fn shown(cx: &mut TestAppContext, window: WindowHandle<Workspace>, selector: &'s
     visual.debug_bounds(selector).is_some()
 }
 
+/// Whether the Choose Statement to Execute window stands over the workspace.
+fn chooser_open(cx: &mut TestAppContext, window: WindowHandle<Workspace>) -> bool {
+    window
+        .read_with(cx, |workspace, _| workspace.overlay_view())
+        .unwrap()
+        .and_then(|view| {
+            view.downcast::<crate::database_chooser::StatementChooserModal>()
+                .ok()
+        })
+        .is_some()
+}
+
 #[ui_kit::gpui::test]
 fn the_console_row_runs_the_statement_at_the_caret(cx: &mut TestAppContext) {
     let (window, panel) = source_shown(cx, "sql-bar-console");
@@ -154,6 +166,14 @@ fn the_console_row_runs_the_statement_at_the_caret(cx: &mut TestAppContext) {
 
     press(cx, window, "ctrl-home");
     click(cx, window, "database-sql-execute");
+    draw(cx, window);
+    assert!(
+        chooser_open(cx, window),
+        "two statements ask which part of the console Execute runs"
+    );
+    // The first row is the statement under the caret: Enter runs it.
+    press(cx, window, "enter");
+    draw(cx, window);
     wait_for_signal(cx, "the result of the statement at the caret", |cx| {
         panel.read_with(cx, |panel, _| !panel.results_for_test().is_empty())
     });

@@ -11,16 +11,19 @@ mod complete;
 mod console;
 mod data;
 mod ddl;
+mod diagram;
 mod explain;
 mod export;
 mod format;
 mod history;
+mod import;
 mod modify_table;
 mod passwords;
 mod protocol;
 mod quick_doc;
 mod schema;
 mod session;
+mod snippets;
 mod sources;
 
 pub use backup::{
@@ -50,6 +53,10 @@ pub use explain::{ExplainNode, ExplainPlan, explain_statement, plan_of};
 pub use export::{ExportFormat, Exporter, SelectionStats, format_selection, selection_stats};
 pub use format::{FormatOptions, KeywordCase, format_sql, format_sql_range};
 pub use history::{HistoryEntry, HistoryFilter, HistoryStore, MAX_ENTRIES as MAX_HISTORY_ENTRIES};
+pub use import::{
+    ColumnMapping, ImportFormat, ImportOptions, ParsedImport, auto_map_columns,
+    build_insert_batches, parse_import_file, parse_import_text,
+};
 pub use modify_table::{
     ColumnDraft, ForeignKeyDraft, IndexDraft, ReferentialAction, TableDraft, diff_table_ddl,
 };
@@ -67,8 +74,9 @@ pub use session::{Launch, Session, explain_output};
 pub use sources::{
     ConsoleFile, DownloadProgress, Driver, DriverKind, DriverPackage, Secret, Source, SourceId,
     SourceStore, Suggestion, Support, VendorTemplate, console_display_title, console_number,
-    console_path, ensure_console, list_all_consoles, list_consoles, new_console, next_console_path,
-    points_elsewhere, running_parameter, source_of_console, split_password, state_folder,
+    console_path, delete_console_file, duplicate_console_file, ensure_console, list_all_consoles,
+    list_consoles, new_console, next_console_path, points_elsewhere, rename_console_file,
+    running_parameter, sanitize_console_stem, source_of_console, split_password, state_folder,
     url_for_database,
 };
 
@@ -88,3 +96,53 @@ pub const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 pub const MAX_BINARY_BYTES: usize = 4 * 1024;
 /// How long a large text value may be before the rest is left out.
 pub const MAX_TEXT_BYTES: usize = 64 * 1024;
+
+pub use diagram::{
+    ErColumn, ErDiagram, ErDiagramInput, ErEdge, ErNode, build_er_diagram, export_mermaid_er,
+    verify_no_overlaps,
+};
+mod compare;
+pub use compare::{
+    CompareKind, DiffMark, ItemDiff, SchemaCompareResult, TableCompareEntry, compare_schemas,
+    compare_schemas_with, compare_tables,
+};
+mod column_stats;
+pub use column_stats::{
+    ColumnProfile, TOP_VALUES, ValueFrequency, compute_column_stats,
+    compute_column_stats_from_result, format_stats_summary,
+};
+pub use snippets::{SqlSnippet, builtin_snippets, expand_snippet, matching_snippets};
+
+mod generator;
+pub use generator::{
+    ColumnGenerator, DEFAULT_BATCH_SIZE, DEFAULT_SEED, GeneratorKind, GeneratorPlan, choices_for,
+    default_plan, generate_insert_batches, generate_rows, infer_column_generator,
+};
+
+mod sources_io;
+pub use sources_io::{
+    BUNDLE_VERSION, ImportSourcesReport, SourcesBundle, export_sources_json,
+    merge_imported_sources, parse_sources_json,
+};
+
+mod safety;
+pub use safety::{SourceColor, SourceSafety, SourceSafetyStore, is_mutating_statement};
+
+mod result_diff;
+pub use result_diff::{
+    ResultCellDiff, ResultDiff, ResultDiffSummary, ResultRowDiff, ResultRowDiffKind,
+    compare_results, format_diff_markdown,
+};
+
+mod object_search;
+pub use object_search::{
+    ObjectEntry, ObjectKind, ObjectMatch, collect_object_entries, search_database_objects,
+};
+
+mod statement_scope;
+pub use statement_scope::{
+    ExecutionScope, ExecutionScopeKind, byte_offset_at, execution_candidates,
+};
+
+mod bookmarks;
+pub use bookmarks::{BookmarkStore, SavedQuery};

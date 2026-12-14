@@ -6,11 +6,12 @@
 //! view never waits for a database on the thread that draws it.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use database::{
-    Column, DataModel, Dialect, ExportFormat, PageQuery, Plan, RowKind, SelectionStats, SourceId,
-    Table, TableKind, TableRef, Value, format_selection, identifying_columns, insert_literal,
-    selection_stats, tsv,
+    Column, ColumnProfile, DataModel, Dialect, ExportFormat, PageQuery, Plan, RowKind,
+    SelectionStats, SourceId, Table, TableKind, TableRef, Value, compute_column_stats,
+    format_selection, identifying_columns, insert_literal, selection_stats, tsv,
 };
 use ui_kit::gpui::{
     DispatchPhase, ListHorizontalSizingBehavior, Modifiers, MouseMoveEvent, MouseUpEvent,
@@ -22,8 +23,9 @@ use ui_kit::*;
 use workspace::Workspace;
 
 use crate::database_panel::{
-    DataCommand, DataEvent, DataRequest, DataTicket, DatabasePanel, small_button,
+    DataCommand, DataEvent, DataRequest, DataTicket, DatabasePanel, small_button, where_condition,
 };
+use crate::database_stats::{ColumnStatsModal, StatsFilter};
 
 /// The width of a cell of the data grid.
 const CELL_WIDTH: f32 = 160.;
@@ -1114,6 +1116,49 @@ impl DatabaseDataView {
         cx.notify();
     }
 
+    /// Copies the selected row as a new row below it. The key columns stay empty, so the
+    /// database fills an auto-increment key and any other key is typed before Submit.
+    fn clone_row(&mut self, cx: &mut Context<Self>) {
+        if self.busy(cx) {
+            return;
+        }
+        if self.is_read_only() {
+            self.status = self.read_only_reason();
+            cx.notify();
+            return;
+        }
+        let Some((row, _)) = self.selected else {
+            return;
+        };
+        let Some(at) = self.model.clone_row(row) else {
+            return;
+        };
+        self.select_cell(at, 0);
+        self.scroll.scroll_to_item(at, ScrollStrategy::Nearest);
+        self.error = None;
+        self.status = Some("The row is copied; Submit saves it.".to_owned());
+        cx.notify();
+    }
+
+    /// The condition of the selected cell for the filter field, when a cell is selected.
+    fn selected_condition(&self) -> Option<String> {
+        let (row, column) = self.selected?;
+        let value = self.model.row(row)?.cell(column)?;
+        let name = self.model.columns().get(column)?.name.as_str();
+        Some(where_condition(self.dialect, name, value))
+    }
+
+    /// Puts a condition into the filter field and reads the first page with it.
+    fn filter_by_value(&mut self, condition: String, cx: &mut Context<Self>) {
+        if self.busy(cx) {
+            return;
+        }
+        self.filter = TextField::from_text(condition);
+        self.filter_active = false;
+        self.page = 0;
+        self.load(cx);
+    }
+
     fn delete_row(&mut self, cx: &mut Context<Self>) {
         if self.busy(cx) {
             return;
@@ -1856,6 +1901,7 @@ impl DatabaseDataView {
             ("f5", _, _) | ("r", true, false) => self.load(cx),
             ("enter", true, _) => self.submit(false, cx),
             ("insert", false, true) => self.add_row(cx),
+            ("d", true, false) => self.clone_row(cx),
             ("delete", true, _) => self.delete_row(cx),
             ("n", true, true) => self.set_null(cx),
             ("c", true, _) => self.copy(cx),
@@ -2094,6 +2140,27 @@ impl DatabaseDataView {
         );
         bar = bar.child(
             icon_button(
+                "database-data-clone-row",
+                "general/copy",
+                "Clone Row",
+                Some(
+                    keymap::shortcut_label(
+                        if cfg!(target_os = "macos") {
+                            "cmd-d"
+                        } else {
+                            "ctrl-d"
+                        },
+                        keymap::platform(),
+                    )
+                    .into(),
+                ),
+                theme,
+            )
+            .debug_selector(|| "database-data-clone-row".to_owned())
+            .on_click(cx.listener(|this, _, _, cx| this.clone_row(cx))),
+        );
+        bar = bar.child(
+            icon_button(
                 "database-data-delete",
                 "general/minus",
                 "Delete Row",
@@ -2177,6 +2244,11 @@ impl DatabaseDataView {
         let insert = view.clone();
         let markdown = view.clone();
         let null = view.clone();
+        let clone = view.clone();
+        let filter = view.clone();
+        let condition = (!self.transpose)
+            .then(|| self.selected_condition())
+            .flatten();
         let mut entries = vec![
             MenuEntry::new("Copy", move |_, cx| {
                 copy.update(cx, |view, cx| view.copy(cx));
@@ -2206,6 +2278,29 @@ impl DatabaseDataView {
                 })
                 .shortcut("Ctrl+Alt+N"),
             );
+            if !self.transpose {
+                entries.push(
+                    MenuEntry::new("Clone Row", move |_, cx| {
+                        clone.update(cx, |view, cx| view.clone_row(cx));
+                    })
+                    .shortcut("Ctrl+D"),
+                );
+            }
+        }
+        if let Some(condition) = condition {
+            entries.push(
+                MenuEntry::new("Filter by Value", move |_, cx| {
+                    filter.update(cx, |view, cx| view.filter_by_value(condition.clone(), cx));
+                })
+                .shortcut("Ctrl+Shift+F"),
+            );
+        }
+        // The statistics of the column under the pointer, over the rows the page holds.
+        if let Some(column) = self.selected.map(|(_, column)| column)
+            && let Some(entry) = self.statistics_entry(column, cx)
+        {
+            entries.push(MenuEntry::separator());
+            entries.push(entry);
         }
         let Some(workspace) = self.workspace.upgrade() else {
             return;
@@ -2215,7 +2310,8 @@ impl DatabaseDataView {
         });
     }
 
-    /// The menu of a column header: the sort in either order.
+    /// The menu of a column header: the sort in either order and the statistics of the
+    /// column over the rows of the page.
     fn header_menu(&mut self, column: usize, position: Point<Pixels>, cx: &mut Context<Self>) {
         let Some(name) = self.columns.get(column).map(|column| column.name.clone()) else {
             return;
@@ -2223,7 +2319,7 @@ impl DatabaseDataView {
         let view = cx.entity();
         let (ascending, descending) = (view.clone(), view.clone());
         let (up_name, down_name) = (name.clone(), name);
-        let entries = vec![
+        let mut entries = vec![
             MenuEntry::new("Sort Ascending", move |_, cx| {
                 ascending.update(cx, |view, cx| view.sort_by(up_name.clone(), true, cx));
             }),
@@ -2231,12 +2327,55 @@ impl DatabaseDataView {
                 descending.update(cx, |view, cx| view.sort_by(down_name.clone(), false, cx));
             }),
         ];
+        if let Some(entry) = self.statistics_entry(column, cx) {
+            entries.push(MenuEntry::separator());
+            entries.push(entry);
+        }
         let Some(workspace) = self.workspace.upgrade() else {
             return;
         };
         workspace.update(cx, |workspace, cx| {
             workspace.show_menu(position, entries, cx)
         });
+    }
+
+    /// The statistics of a column over the rows the page has loaded, in their order.
+    fn column_profile(&self, column: usize) -> Option<ColumnProfile> {
+        let found = self.model.columns().get(column)?.clone();
+        let values: Vec<Value> = (0..self.model.row_count())
+            .filter_map(|row| self.model.row(row)?.cell(column).cloned())
+            .collect();
+        let refs: Vec<&Value> = values.iter().collect();
+        Some(compute_column_stats(&found, &refs))
+    }
+
+    /// The Column Statistics row of the menu of a cell or a header: the profile of the
+    /// column over the page, and the filter a top value writes into the WHERE field so the
+    /// page is read with it.
+    fn statistics_entry(&self, column: usize, cx: &mut Context<Self>) -> Option<MenuEntry> {
+        let profile = self.column_profile(column)?;
+        let name = profile.column_name.clone();
+        let dialect = self.dialect;
+        let view = cx.entity();
+        let workspace = self.workspace.clone();
+        let on_filter: StatsFilter = Arc::new(move |text, is_null, _window, cx| {
+            let quoted = dialect.quote_name(&name);
+            let condition = if is_null {
+                format!("{quoted} IS NULL")
+            } else {
+                format!("{quoted} = '{}'", text.replace('\'', "''"))
+            };
+            view.update(cx, |view, cx| view.filter_by_value(condition.clone(), cx));
+        });
+        Some(MenuEntry::new("Column Statistics…", move |window, cx| {
+            let Some(workspace) = workspace.upgrade() else {
+                return;
+            };
+            let on_filter = on_filter.clone();
+            workspace.update(cx, |workspace, cx| {
+                ColumnStatsModal::show(profile.clone(), Some(on_filter), workspace, window, cx)
+            });
+        }))
     }
 
     /// The sort icon of a column: ascending, then descending, then no sort, and the rows

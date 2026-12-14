@@ -185,19 +185,7 @@ pub(crate) fn entries(input: &Input) -> Vec<Entry> {
             .get(&source.id)
             .map_or(&[][..], Vec::as_slice);
         let current = crate::database_panel::database_name_of_url(&source.url);
-        // The databases of the server are listed when the address names none of them or the
-        // server names more than one; a source of a single named database keeps its schemas
-        // right under it. A product whose address carries a database elsewhere, such as a
-        // file or an H2 address, lists no database node.
-        let server = matches!(
-            source.kind,
-            DriverKind::PostgreSql
-                | DriverKind::MySql
-                | DriverKind::MariaDb
-                | DriverKind::SqlServer
-        );
-        let show_databases =
-            server && (databases.len() > 1 || (databases.len() == 1 && current.is_none()));
+        let show_databases = lists_databases(source, databases);
         let hint = if show_databases {
             Some(databases.len().to_string())
         } else {
@@ -296,6 +284,54 @@ pub(crate) fn entries(input: &Input) -> Vec<Entry> {
         }
     }
     rows
+}
+
+/// The tables of every source with the database their rows hang under, as the tree shows
+/// them. Every loaded table of every database is listed, whatever the user folded and
+/// whatever the filter holds: the Go to Database Object window finds an object of a branch
+/// that is not on screen.
+pub(crate) fn table_groups(input: &Input) -> Vec<(SourceId, Option<String>, Vec<Table>)> {
+    let mut groups = Vec::new();
+    for source in input.sources {
+        let tables = input.tables.get(&source.id).map_or(&[][..], Vec::as_slice);
+        let databases = input
+            .databases
+            .get(&source.id)
+            .map_or(&[][..], Vec::as_slice);
+        if lists_databases(source, databases) {
+            let current = crate::database_panel::database_name_of_url(&source.url);
+            for database in databases {
+                let group = match current.as_deref() {
+                    Some(current) if current.eq_ignore_ascii_case(database) => tables,
+                    _ => input
+                        .database_tables
+                        .get(&(source.id.clone(), database.clone()))
+                        .map_or(&[][..], Vec::as_slice),
+                };
+                if !group.is_empty() {
+                    groups.push((source.id.clone(), Some(database.clone()), group.to_vec()));
+                }
+            }
+        } else if !tables.is_empty() {
+            groups.push((source.id.clone(), None, tables.to_vec()));
+        }
+    }
+    groups
+}
+
+/// Whether the tree lists the databases of the server under a source: the address names
+/// none of them, or the server holds more than one. A source of a single named database
+/// keeps its schemas right under it. A product whose address carries the database
+/// elsewhere, such as a file or an H2 address, lists no database node.
+fn lists_databases(source: &Source, databases: &[String]) -> bool {
+    let server = matches!(
+        source.kind,
+        DriverKind::PostgreSql | DriverKind::MySql | DriverKind::MariaDb | DriverKind::SqlServer
+    );
+    server
+        && (databases.len() > 1
+            || (databases.len() == 1
+                && crate::database_panel::database_name_of_url(&source.url).is_none()))
 }
 
 /// Whether a database node is open. The database of the source address starts open, as its

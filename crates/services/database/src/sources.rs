@@ -428,6 +428,128 @@ pub fn new_console(state_dir: &Path, source: &SourceId) -> io::Result<PathBuf> {
     Ok(file)
 }
 
+/// The characters that no file name keeps: a folder, a volume or a device stands behind
+/// each of them.
+const FORBIDDEN_NAME_CHARACTERS: &[char] = &['/', '\\', ':', '*', '?', '"', '<', '>', '|'];
+
+/// The stem of a console file from the name the user typed: the trailing `.sql` goes, the
+/// characters no file name keeps go, and a name that leaves the folder of its source is
+/// refused. `analytics.sql` and `analytics` give `analytics`.
+pub fn sanitize_console_stem(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    let stem = trimmed
+        .get(trimmed.len().saturating_sub(4)..)
+        .filter(|tail| tail.eq_ignore_ascii_case(".sql"))
+        .map_or(trimmed, |_| trimmed[..trimmed.len() - 4].trim());
+    if stem.is_empty() {
+        return Err("A console needs a name".to_owned());
+    }
+    // A name that walks out of the folder is refused rather than cleaned, so the file the
+    // user asked for is never silently another one.
+    if Path::new(stem).components().any(|component| {
+        matches!(
+            component,
+            Component::ParentDir | Component::CurDir | Component::RootDir | Component::Prefix(_)
+        )
+    }) {
+        return Err("A console name cannot leave the folder of its source".to_owned());
+    }
+    let cleaned: String = stem
+        .chars()
+        .filter(|character| {
+            !FORBIDDEN_NAME_CHARACTERS.contains(character) && !character.is_control()
+        })
+        .collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        return Err("A console needs a name of letters, digits or a dot".to_owned());
+    }
+    Ok(cleaned.to_owned())
+}
+
+/// Whether two paths name the same file, as a change of the case of a name does on Windows.
+fn same_file(left: &Path, right: &Path) -> bool {
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(left), Ok(right)) => left == right,
+        _ => left == right,
+    }
+}
+
+/// Refuses a path that is not a file of the console folder of `source`: a file of another
+/// folder, a folder itself or a file below a subfolder of it.
+fn console_file_of(state_dir: &Path, source: &SourceId, path: &Path) -> io::Result<()> {
+    let folder = console_folder(state_dir, source);
+    let folder = folder.canonicalize().unwrap_or(folder);
+    let parent = path.parent().map(|parent| {
+        parent
+            .canonicalize()
+            .unwrap_or_else(|_| parent.to_path_buf())
+    });
+    if parent.as_deref() != Some(folder.as_path()) || path.file_name().is_none() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{} is not a console of this source", path.display()),
+        ));
+    }
+    Ok(())
+}
+
+/// Renames a console file of `source` to `<stem>.sql`, where `new_name` is the name without
+/// the extension, and returns the new path. A name that would leave the console folder, and
+/// a file that already carries the name, are refused: the console keeps its own name.
+pub fn rename_console_file(
+    state_dir: &Path,
+    source: &SourceId,
+    old_path: &Path,
+    new_name: &str,
+) -> io::Result<PathBuf> {
+    console_file_of(state_dir, source, old_path)?;
+    let stem = sanitize_console_stem(new_name)
+        .map_err(|reason| io::Error::new(io::ErrorKind::InvalidInput, reason))?;
+    let target = console_folder(state_dir, source).join(format!("{stem}.sql"));
+    let same = target.exists() && same_file(old_path, &target);
+    if target.exists() && !same {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("{} already exists", target.display()),
+        ));
+    }
+    if target != old_path {
+        fs::rename(old_path, &target)?;
+    }
+    Ok(target)
+}
+
+/// Copies a console file of `source` under the next free name of its folder, and returns
+/// the copy. A source file that is not there gives an empty console.
+pub fn duplicate_console_file(
+    state_dir: &Path,
+    source: &SourceId,
+    src_path: &Path,
+) -> io::Result<PathBuf> {
+    let target = next_console_path(state_dir, source);
+    if let Some(directory) = target.parent() {
+        fs::create_dir_all(directory)?;
+    }
+    if src_path.is_file() {
+        fs::copy(src_path, &target)?;
+    } else {
+        fs::write(&target, "")?;
+    }
+    Ok(target)
+}
+
+/// Removes a console file of `source`. A file that is already gone counts as removed; a path
+/// outside the console folder of the source is refused.
+pub fn delete_console_file(state_dir: &Path, source: &SourceId, path: &Path) -> io::Result<()> {
+    console_file_of(state_dir, source, path)?;
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
 /// The source whose console is `path`, when a `.sql` file lies in the console folder of one.
 pub fn source_of_console(state_dir: &Path, path: &Path) -> Option<SourceId> {
     if !path
@@ -905,6 +1027,71 @@ mod tests {
         assert_eq!(
             next_console_path(directory.path(), &source).file_name(),
             Some("console-4.sql".as_ref())
+        );
+    }
+
+    #[test]
+    fn a_console_is_renamed_inside_its_folder_only() {
+        let directory = test_support::TempDir::new("database-console-rename");
+        let source = SourceId::new("owners");
+        ensure_console(directory.path(), &source).unwrap();
+        let second = new_console(directory.path(), &source).unwrap();
+        fs::write(&second, "SELECT 2;").unwrap();
+
+        let renamed =
+            rename_console_file(directory.path(), &source, &second, "orders-report").unwrap();
+        assert_eq!(
+            renamed.file_name().and_then(|name| name.to_str()),
+            Some("orders-report.sql")
+        );
+        assert!(!second.exists(), "the old name is gone");
+        assert_eq!(fs::read_to_string(&renamed).unwrap(), "SELECT 2;");
+
+        let escaped = rename_console_file(directory.path(), &source, &renamed, "../evil");
+        assert!(escaped.is_err(), "a name that leaves the folder is refused");
+        assert!(renamed.exists(), "the console keeps its name");
+
+        let conflict = rename_console_file(directory.path(), &source, &renamed, "console");
+        assert_eq!(conflict.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert!(renamed.exists(), "a taken name leaves the console alone");
+
+        let outside = directory.path().join("outside.sql");
+        fs::write(&outside, "").unwrap();
+        let refused = rename_console_file(directory.path(), &source, &outside, "inside");
+        assert_eq!(refused.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert!(
+            outside.exists(),
+            "a file of another folder is not a console"
+        );
+    }
+
+    #[test]
+    fn a_console_is_duplicated_and_deleted_inside_its_folder_only() {
+        let directory = test_support::TempDir::new("database-console-copy");
+        let source = SourceId::new("owners");
+        let first = ensure_console(directory.path(), &source).unwrap();
+        fs::write(&first, "SELECT 1;").unwrap();
+
+        let copy = duplicate_console_file(directory.path(), &source, &first).unwrap();
+        assert_eq!(
+            copy.file_name().and_then(|name| name.to_str()),
+            Some("console-2.sql")
+        );
+        assert_eq!(fs::read_to_string(&copy).unwrap(), "SELECT 1;");
+
+        delete_console_file(directory.path(), &source, &copy).unwrap();
+        assert!(!copy.exists(), "the removed console is gone");
+        assert!(
+            delete_console_file(directory.path(), &source, &copy).is_ok(),
+            "a console that is already gone counts as removed"
+        );
+
+        let outside = directory.path().join("outside.sql");
+        fs::write(&outside, "SELECT 0;").unwrap();
+        assert!(delete_console_file(directory.path(), &source, &outside).is_err());
+        assert!(
+            outside.exists(),
+            "a file of another folder is not a console"
         );
     }
 

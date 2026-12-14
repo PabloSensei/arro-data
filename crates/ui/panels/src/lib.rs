@@ -2858,3 +2858,68 @@ mod window_tests_data_dg_extras;
 // The window waits for the button of the Database panel, which the next task adds.
 #[allow(dead_code)]
 mod database_history;
+
+mod database_import;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_import;
+
+mod database_diagram;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_diagram;
+
+mod database_compare;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_compare;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_batch9;
+
+mod database_stats;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_stats;
+
+mod database_generator;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_generator;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_batch10;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_safety_form;
+
+mod database_result_diff;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_result_diff;
+
+mod database_go_to;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_go_to;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_batch11;
+
+mod database_chooser;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_chooser;
+
+mod database_console_manage;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_console_manage;
+
+mod database_bookmarks;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_bookmarks;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_batch12;

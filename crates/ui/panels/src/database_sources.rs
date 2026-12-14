@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use database::{
-    Driver, DriverKind, DriverPackage, Event, Secret, Source, SourceId, Suggestion, Support,
-    VendorTemplate,
+    Driver, DriverKind, DriverPackage, Event, Secret, Source, SourceColor, SourceId, SourceSafety,
+    Suggestion, Support, VendorTemplate,
 };
 use ui_kit::metrics::*;
 use ui_kit::prelude::*;
@@ -27,6 +27,8 @@ const HEIGHT_SHARE: f32 = 0.8;
 const MIN_SIZE: (f32, f32) = (640., 420.);
 /// The width of the list of connections.
 const LIST_WIDTH: f32 = 240.;
+/// The height of a row of the form, as the fields of the Database window are drawn.
+const FIELD_HEIGHT: f32 = 26.;
 /// Every label the form can show. The label column is measured with all of them, so it keeps
 /// its width when a row comes and goes.
 const FORM_LABELS: &[&str] = &[
@@ -40,6 +42,7 @@ const FORM_LABELS: &[&str] = &[
     "Password",
     "Driver jar",
     "Driver version",
+    "Tag color",
 ];
 /// The file a new H2 or SQLite connection points at, until the user picks another one.
 const DEFAULT_FILE: &str = "~/test";
@@ -225,6 +228,10 @@ struct Draft {
     driver: TextField,
     version: TextField,
     module: Option<String>,
+    /// A statement that changes the database waits for the user before it runs.
+    read_only: bool,
+    /// The color of the tag of the connection in the tree.
+    color: SourceColor,
 }
 
 /// One connection the window saves: the connection as the window holds it, the password the
@@ -299,13 +306,20 @@ impl Draft {
             driver: TextField::default(),
             version: TextField::default(),
             module: None,
+            read_only: false,
+            color: SourceColor::default(),
         };
         draft.reset_address(vendor);
         draft
     }
 
     /// The connection of the panel, as the window reads it.
-    fn from_source(source: &Source, stored: bool, vendor: Option<&VendorTemplate>) -> Self {
+    fn from_source(
+        source: &Source,
+        safety: SourceSafety,
+        stored: bool,
+        vendor: Option<&VendorTemplate>,
+    ) -> Self {
         let mut draft = Self::blank(source.kind, vendor, stored);
         draft.id = Some(source.id.clone());
         draft.account = source.user.clone();
@@ -314,6 +328,8 @@ impl Draft {
         draft.user = TextField::from_text(source.user.clone());
         draft.driver = TextField::from_text(driver_text(source.driver_jar.as_ref()));
         draft.module = source.module.clone();
+        draft.read_only = safety.read_only;
+        draft.color = safety.color;
         draft.save_changed = false;
         draft.read_address();
         draft
@@ -489,6 +505,33 @@ fn driver_text(jar: Option<&PathBuf>) -> String {
     jar.map(|jar| jar.display().to_string()).unwrap_or_default()
 }
 
+/// The color of a tag on screen. The hue stays the same on every theme, so the tag of a
+/// production connection reads the same in the dark one and in the light one; `None` has no
+/// hue and keeps the surface of the form.
+pub(crate) fn tag_color(color: SourceColor) -> Option<Hsla> {
+    let hex = match color {
+        SourceColor::Default => return None,
+        SourceColor::Red => 0xd0_4f_4f,
+        SourceColor::Amber => 0xe0_9b_3d,
+        SourceColor::Green => 0x22_a5_5c,
+        SourceColor::Blue => 0x30_8c_e0,
+        SourceColor::Purple => 0x9b_62_d0,
+    };
+    Some(rgb(hex).into())
+}
+
+/// The part of the selector of a tag color that the window tests name.
+fn color_selector(color: SourceColor) -> &'static str {
+    match color {
+        SourceColor::Default => "default",
+        SourceColor::Red => "red",
+        SourceColor::Amber => "amber",
+        SourceColor::Green => "green",
+        SourceColor::Blue => "blue",
+        SourceColor::Purple => "purple",
+    }
+}
+
 /// The Data Sources window: a modal dialog over the workspace.
 pub(crate) struct DataSourcesDialog {
     panel: Entity<DatabasePanel>,
@@ -569,7 +612,8 @@ impl DataSourcesDialog {
             .iter()
             .map(|source| {
                 let stored = snapshot.secrets_ready && snapshot.stored.contains(&source.id);
-                Draft::from_source(source, stored, vendor_of(source.kind))
+                let safety = panel.read(cx).safety_for(&source.id);
+                Draft::from_source(source, safety, stored, vendor_of(source.kind))
             })
             .collect();
         let selected = match opening {
@@ -1079,8 +1123,21 @@ impl DataSourcesDialog {
         let assigned = self
             .panel
             .update(cx, |panel, cx| panel.apply_data_sources(changes, close, cx));
-        for (draft, id) in self.drafts.iter_mut().zip(assigned) {
-            draft.saved(id);
+        // The safety goes with the connection under the id the panel gave it, so a connection
+        // the window added is protected from its first statement on.
+        for (index, id) in assigned.into_iter().enumerate() {
+            let Some(draft) = self.drafts.get_mut(index) else {
+                continue;
+            };
+            let safety = SourceSafety {
+                read_only: draft.read_only,
+                color: draft.color,
+            };
+            draft.saved(id.clone());
+            if let Some(id) = id {
+                self.panel
+                    .update(cx, |panel, cx| panel.set_safety(id, safety, cx));
+            }
         }
         self.removed.clear();
         self.error = None;
@@ -1423,7 +1480,82 @@ impl DataSourcesDialog {
             theme,
         ));
         body = body.child(self.driver_section(draft, shows(Field::Version), width, theme, cx));
+        body = body.child(self.safety_section(draft, width, theme, cx));
         body
+    }
+
+    /// Read-only and the tag color of the connection: the two marks that keep a production
+    /// source from a change made by accident. A statement that changes the database waits
+    /// for the user on a source that is read-only, and the color paints the tree.
+    fn safety_section(
+        &self,
+        draft: &Draft,
+        width: f32,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let read_only = div()
+            .id("database-source-read-only")
+            .debug_selector(|| "database-source-read-only".to_owned())
+            .flex()
+            .items_center()
+            .gap(px(SPACE_XS))
+            .h(px(FIELD_HEIGHT))
+            .text_size(px(TEXT_SMALL))
+            .cursor_pointer()
+            .child(checkbox(draft.read_only, theme))
+            .child("Read-only")
+            .tooltip(|_, cx| {
+                tooltip(
+                    "Ask before a statement that changes the data or the structure".to_owned(),
+                    None,
+                    cx,
+                )
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(draft) = this.selected_draft_mut() {
+                    draft.read_only = !draft.read_only;
+                }
+                cx.notify();
+            }));
+        let mut colors = div()
+            .flex()
+            .items_center()
+            .gap(px(SPACE_S))
+            .h(px(FIELD_HEIGHT));
+        for (index, color) in SourceColor::all().iter().copied().enumerate() {
+            let chosen = draft.color == color;
+            let selector = format!("database-source-color-{}", color_selector(color));
+            let hint = SharedString::from(color.title());
+            let swatch = div()
+                .id(("database-source-color", index))
+                .debug_selector(move || selector.clone())
+                .flex_none()
+                .size(px(18.))
+                .rounded(px(4.))
+                .border_2()
+                .border_color(if chosen {
+                    theme.text
+                } else {
+                    theme.control_border
+                })
+                .when_some(tag_color(color), |this, hue| this.bg(hue))
+                .cursor_pointer()
+                .tooltip(move |_, cx| tooltip(hint.clone(), None, cx))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(draft) = this.selected_draft_mut() {
+                        draft.color = color;
+                    }
+                    cx.notify();
+                }));
+            colors = colors.child(swatch);
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(SPACE_S))
+            .child(Self::row(width, "", read_only, theme))
+            .child(Self::row(width, "Tag color", colors, theme))
     }
 
     /// The product of the connection, as a button that opens the list of the products.
@@ -1807,6 +1939,14 @@ impl DataSourcesDialog {
     /// The Save password flag of the selected connection, for the window tests.
     pub(crate) fn save_password_for_test(&self) -> Option<bool> {
         self.selected_draft().map(|draft| draft.save_password)
+    }
+
+    /// The safety of the selected connection, for the window tests.
+    pub(crate) fn safety_for_test(&self) -> Option<SourceSafety> {
+        self.selected_draft().map(|draft| SourceSafety {
+            read_only: draft.read_only,
+            color: draft.color,
+        })
     }
 
     /// The connection the selected draft would save, for the window tests.

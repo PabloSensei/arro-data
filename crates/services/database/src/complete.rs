@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 
 use crate::data::{Dialect, TableRef};
-use crate::schema::{Table, TableKind};
+use crate::schema::{Column, Table, TableKind};
 
 /// One name the caret may take, with the kind the window draws next to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,24 +77,35 @@ pub fn complete(
     default_schema: Option<&str>,
 ) -> Vec<SqlSuggestion> {
     let context = context(text, caret);
+    let tokens = lex(text);
+    let statement = statement_at(&tokens, caret.min(text.len())).unwrap_or(&[]);
+    let query = query_tokens(statement, caret);
+    let ctes = cte_tables(statement, tables, default_schema);
     let mut suggestions = Vec::new();
     match context {
         SqlContext::Objects => {
-            push_objects(&mut suggestions, tables, default_schema, None);
+            push_objects(&mut suggestions, tables, &ctes, default_schema, None);
         }
         SqlContext::Qualified {
             qualifier,
             tables: used,
         } => {
-            let resolved = resolve_qualifier(&used, &qualifier, tables, default_schema);
+            let resolved = resolve_qualifier(&used, &qualifier, tables, &ctes, default_schema);
             match resolved {
                 Some(found) => push_columns(&mut suggestions, found),
                 // A qualifier that is not a table may be a schema of the tree.
-                None => push_objects_for_schema(&mut suggestions, tables, &qualifier),
+                None => push_objects_for_schema(&mut suggestions, tables, &ctes, &qualifier),
             }
         }
         SqlContext::Expression { tables: used } => {
-            let resolved = resolve_tables(&used, tables, default_schema);
+            suggestions.extend(foreign_key_conditions(
+                query,
+                caret,
+                tables,
+                &ctes,
+                default_schema,
+            ));
+            let resolved = resolve_tables(&used, tables, &ctes, default_schema);
             for table in &resolved {
                 push_columns(&mut suggestions, table);
             }
@@ -120,11 +131,13 @@ pub fn problems(
     let tokens = lex(text);
     let mut problems = Vec::new();
     for statement in statements(&tokens) {
+        let ctes = cte_tables(statement, tables, default_schema);
         let uses = table_uses(statement);
         let mut resolved = Vec::new();
         for table_use in &uses {
             match lookup(
                 tables,
+                &ctes,
                 table_use.schema.as_deref(),
                 &table_use.name,
                 default_schema,
@@ -140,7 +153,7 @@ pub fn problems(
         if resolved.is_empty() {
             continue;
         }
-        let known = known_names(&uses, &resolved);
+        let known = known_names(&uses, &resolved, &ctes);
         let mut index = 0;
         while index < statement.len() {
             let token = &statement[index];
@@ -188,6 +201,7 @@ pub fn problems(
                     .and_then(|table_use| {
                         lookup(
                             tables,
+                            &ctes,
                             table_use.schema.as_deref(),
                             &table_use.name,
                             default_schema,
@@ -267,21 +281,24 @@ pub fn context(text: &str, caret: usize) -> SqlContext {
     let Some(statement) = statement_at(&tokens, caret) else {
         return SqlContext::Empty;
     };
+    // The query the caret belongs to: the main query of a `WITH`, or the body of a CTE
+    // whose definition the caret is inside.
+    let query = query_tokens(statement, caret);
     let word_start = word_start(text, caret);
-    let before = statement.iter().rposition(|token| token.end <= word_start);
+    let before = query.iter().rposition(|token| token.end <= word_start);
     // `alias.` and `table.` ask for the columns of that table.
     if let Some(index) = before
-        && is_punct(&statement[index], ".")
-        && let Some(qualifier) = statement.get(index.wrapping_sub(1))
+        && is_punct(&query[index], ".")
+        && let Some(qualifier) = query.get(index.wrapping_sub(1))
         && matches!(qualifier.kind, TokenKind::Word | TokenKind::Quoted)
     {
         return SqlContext::Qualified {
             qualifier: name_of(qualifier),
-            tables: table_uses(statement),
+            tables: table_uses(query),
         };
     }
-    let uses = table_uses(statement);
-    let previous = before.map(|index| &statement[index]);
+    let uses = table_uses(query);
+    let previous = before.map(|index| &query[index]);
     if previous.is_some_and(|token| {
         matches!(
             word_upper(token).as_deref(),
@@ -290,7 +307,7 @@ pub fn context(text: &str, caret: usize) -> SqlContext {
     }) {
         return SqlContext::Objects;
     }
-    let clause = clause_of(&statement[..before.map_or(0, |index| index + 1)]);
+    let clause = clause_of(&query[..before.map_or(0, |index| index + 1)]);
     if previous.is_some_and(|token| is_punct(token, ","))
         && matches!(clause, Clause::From | Clause::Join)
     {
@@ -304,20 +321,26 @@ pub fn context(text: &str, caret: usize) -> SqlContext {
 fn push_objects(
     suggestions: &mut Vec<SqlSuggestion>,
     tables: &[Table],
+    ctes: &[Table],
     default_schema: Option<&str>,
     schema: Option<&str>,
 ) {
-    let mut ordered: Vec<&Table> = tables
+    let mut ordered: Vec<&Table> = ctes
         .iter()
+        .chain(tables)
         .filter(|table| schema.is_none_or(|schema| table.schema.eq_ignore_ascii_case(schema)))
         .collect();
     ordered.sort_by(|left, right| {
+        // A CTE is a name of this statement and goes in front of the schema's tables.
+        let left_cte = left.schema.is_empty();
+        let right_cte = right.schema.is_empty();
         let left_default =
             default_schema.is_some_and(|schema| left.schema.eq_ignore_ascii_case(schema));
         let right_default =
             default_schema.is_some_and(|schema| right.schema.eq_ignore_ascii_case(schema));
-        right_default
-            .cmp(&left_default)
+        right_cte
+            .cmp(&left_cte)
+            .then_with(|| right_default.cmp(&left_default))
             .then_with(|| left.schema.cmp(&right.schema))
             .then_with(|| left.name.cmp(&right.name))
     });
@@ -327,9 +350,14 @@ fn push_objects(
 }
 
 /// The objects of one schema, when the part before the dot names a schema and not a table.
-fn push_objects_for_schema(suggestions: &mut Vec<SqlSuggestion>, tables: &[Table], schema: &str) {
+fn push_objects_for_schema(
+    suggestions: &mut Vec<SqlSuggestion>,
+    tables: &[Table],
+    ctes: &[Table],
+    schema: &str,
+) {
     let mut found: Vec<&Table> = Vec::new();
-    for table in tables {
+    for table in ctes.iter().chain(tables) {
         if table.schema.eq_ignore_ascii_case(schema) {
             found.push(table);
         }
@@ -405,6 +433,7 @@ fn resolve_qualifier<'a>(
     statement: &[TableUse],
     qualifier: &str,
     tables: &'a [Table],
+    ctes: &'a [Table],
     default_schema: Option<&str>,
 ) -> Option<&'a Table> {
     if let Some(table_use) = statement.iter().find(|table_use| {
@@ -415,23 +444,26 @@ fn resolve_qualifier<'a>(
     }) {
         return lookup(
             tables,
+            ctes,
             table_use.schema.as_deref(),
             &table_use.name,
             default_schema,
         );
     }
-    lookup(tables, None, qualifier, default_schema)
+    lookup(tables, ctes, None, qualifier, default_schema)
 }
 
 fn resolve_tables<'a>(
     statement: &[TableUse],
     tables: &'a [Table],
+    ctes: &'a [Table],
     default_schema: Option<&str>,
 ) -> Vec<&'a Table> {
     let mut resolved: Vec<&'a Table> = Vec::new();
     for table_use in statement {
         if let Some(table) = lookup(
             tables,
+            ctes,
             table_use.schema.as_deref(),
             &table_use.name,
             default_schema,
@@ -445,10 +477,11 @@ fn resolve_tables<'a>(
     resolved
 }
 
-/// A table of the loaded schema, by name and optionally by schema. The default schema of
-/// the console wins when the name is not qualified.
+/// A table of the loaded schema, by name and optionally by schema. A CTE shadows a table
+/// that has its name, and the default schema of the console wins for the rest.
 fn lookup<'a>(
     tables: &'a [Table],
+    ctes: &'a [Table],
     schema: Option<&str>,
     name: &str,
     default_schema: Option<&str>,
@@ -457,6 +490,12 @@ fn lookup<'a>(
         return tables.iter().find(|table| {
             table.schema.eq_ignore_ascii_case(schema) && table.name.eq_ignore_ascii_case(name)
         });
+    }
+    if let Some(cte) = ctes
+        .iter()
+        .find(|table| table.name.eq_ignore_ascii_case(name))
+    {
+        return Some(cte);
     }
     if let Some(default_schema) = default_schema
         && let Some(table) = tables.iter().find(|table| {
@@ -471,7 +510,7 @@ fn lookup<'a>(
         .find(|table| table.name.eq_ignore_ascii_case(name))
 }
 
-fn known_names(uses: &[TableUse], resolved: &[&Table]) -> HashSet<String> {
+fn known_names(uses: &[TableUse], resolved: &[&Table], ctes: &[Table]) -> HashSet<String> {
     let mut known = HashSet::new();
     for table_use in uses {
         known.insert(table_use.name.to_ascii_lowercase());
@@ -486,6 +525,14 @@ fn known_names(uses: &[TableUse], resolved: &[&Table]) -> HashSet<String> {
         known.insert(table.name.to_ascii_lowercase());
         known.insert(table.schema.to_ascii_lowercase());
         for column in &table.columns {
+            known.insert(column.name.to_ascii_lowercase());
+        }
+    }
+    // The name and the columns of a CTE are written in its definition before the body
+    // names them, so they are known even when the body does not read the CTE.
+    for cte in ctes {
+        known.insert(cte.name.to_ascii_lowercase());
+        for column in &cte.columns {
             known.insert(column.name.to_ascii_lowercase());
         }
     }
@@ -582,6 +629,502 @@ fn statement_at<'a, 't>(tokens: &'a [Token<'t>], caret: usize) -> Option<&'a [To
         }
     }
     (start < tokens.len()).then_some(&tokens[start..])
+}
+
+/// One `name [(columns)] AS (body)` of the `WITH` clause of a statement.
+struct CteDefinition {
+    name: String,
+    /// The names of the column list, when the definition gave one.
+    columns: Option<Vec<String>>,
+    /// The index of the first token inside the parentheses of the body and the index of
+    /// the parenthesis that closes them.
+    body_start: usize,
+    body_end: usize,
+    /// The index of the first token after the closing parenthesis.
+    end: usize,
+}
+
+/// The definitions of the `WITH` clause of a statement, in the order they are written.
+fn cte_definitions(statement: &[Token<'_>]) -> Vec<CteDefinition> {
+    let mut definitions = Vec::new();
+    if !statement
+        .first()
+        .is_some_and(|token| is_word_text(token, "with"))
+    {
+        return definitions;
+    }
+    let mut index = 1;
+    if statement
+        .get(index)
+        .is_some_and(|token| is_word_text(token, "recursive"))
+    {
+        index += 1;
+    }
+    while let Some(token) = statement.get(index) {
+        if !matches!(token.kind, TokenKind::Word | TokenKind::Quoted) {
+            break;
+        }
+        let name = name_of(token);
+        index += 1;
+        let mut columns = None;
+        if statement
+            .get(index)
+            .is_some_and(|token| is_punct(token, "("))
+        {
+            let (names, next) = name_list(statement, index);
+            columns = Some(names);
+            index = next;
+        }
+        if !statement
+            .get(index)
+            .is_some_and(|token| is_word_text(token, "as"))
+        {
+            break;
+        }
+        index += 1;
+        if !statement
+            .get(index)
+            .is_some_and(|token| is_punct(token, "("))
+        {
+            break;
+        }
+        let Some(close) = closing_paren(statement, index) else {
+            break;
+        };
+        definitions.push(CteDefinition {
+            name,
+            columns,
+            body_start: index + 1,
+            body_end: close,
+            end: close + 1,
+        });
+        index = close + 1;
+        if statement
+            .get(index)
+            .is_some_and(|token| is_punct(token, ","))
+        {
+            index += 1;
+            continue;
+        }
+        break;
+    }
+    definitions
+}
+
+/// The tokens of the query the caret belongs to: the body of the CTE it is inside, or the
+/// query after the definitions of the `WITH` clause.
+fn query_tokens<'a, 't>(statement: &'a [Token<'t>], caret: usize) -> &'a [Token<'t>] {
+    let definitions = cte_definitions(statement);
+    let Some(last) = definitions.last() else {
+        return statement;
+    };
+    for definition in &definitions {
+        let open = definition.body_start.wrapping_sub(1);
+        if statement.get(open).is_some_and(|token| token.end <= caret)
+            && statement
+                .get(definition.body_end)
+                .is_some_and(|token| caret <= token.start)
+        {
+            return &statement[definition.body_start..definition.body_end];
+        }
+    }
+    &statement[last.end..]
+}
+
+/// A virtual view for every CTE of a statement, with the columns the definition names or
+/// its projection yields.
+fn cte_tables(
+    statement: &[Token<'_>],
+    tables: &[Table],
+    default_schema: Option<&str>,
+) -> Vec<Table> {
+    let mut ctes: Vec<Table> = Vec::new();
+    for definition in cte_definitions(statement) {
+        let body = &statement[definition.body_start..definition.body_end];
+        let columns = match definition.columns {
+            Some(names) => names
+                .into_iter()
+                .map(|name| Column {
+                    name,
+                    ..Column::default()
+                })
+                .collect(),
+            None => projected_columns(body, tables, &ctes, default_schema),
+        };
+        ctes.push(Table {
+            schema: String::new(),
+            name: definition.name,
+            kind: TableKind::View,
+            columns,
+            ..Table::default()
+        });
+    }
+    ctes
+}
+
+/// The columns the projection of a CTE body yields. A name the body gives an alias keeps
+/// the alias; `*` and `t.*` unfold to the columns of the base tables.
+fn projected_columns(
+    body: &[Token<'_>],
+    tables: &[Table],
+    ctes: &[Table],
+    default_schema: Option<&str>,
+) -> Vec<Column> {
+    let mut columns = Vec::new();
+    let mut depth: usize = 0;
+    let mut select = None;
+    let mut from = body.len();
+    for (index, token) in body.iter().enumerate() {
+        if is_punct(token, "(") {
+            depth += 1;
+            continue;
+        }
+        if is_punct(token, ")") {
+            depth = depth.saturating_sub(1);
+            continue;
+        }
+        if depth != 0 {
+            continue;
+        }
+        match word_upper(token).as_deref() {
+            Some("SELECT") if select.is_none() => select = Some(index),
+            Some("FROM") if select.is_some() => {
+                from = index;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(mut start) = select else {
+        return columns;
+    };
+    start += 1;
+    if body
+        .get(start)
+        .is_some_and(|token| matches!(word_upper(token).as_deref(), Some("DISTINCT" | "ALL")))
+    {
+        start += 1;
+    }
+    let uses = table_uses(body);
+    let resolved = resolve_tables(&uses, tables, ctes, default_schema);
+    for item in split_projection(&body[start.min(from)..from]) {
+        if item.len() == 1 && is_punct(&item[0], "*") {
+            for table in &resolved {
+                for column in &table.columns {
+                    push_projected_column(&mut columns, column.clone());
+                }
+            }
+            continue;
+        }
+        if let Some(qualifier) = star_qualifier(item) {
+            for table_use in &uses {
+                let names_table = table_use
+                    .alias
+                    .as_deref()
+                    .is_some_and(|alias| alias.eq_ignore_ascii_case(&qualifier))
+                    || table_use.name.eq_ignore_ascii_case(&qualifier);
+                if names_table
+                    && let Some(table) = lookup(
+                        tables,
+                        ctes,
+                        table_use.schema.as_deref(),
+                        &table_use.name,
+                        default_schema,
+                    )
+                {
+                    for column in &table.columns {
+                        push_projected_column(&mut columns, column.clone());
+                    }
+                }
+            }
+            continue;
+        }
+        let Some(name) = projection_name(item) else {
+            continue;
+        };
+        let source = resolved.iter().find_map(|table| {
+            table
+                .columns
+                .iter()
+                .find(|column| column.name.eq_ignore_ascii_case(&name))
+        });
+        push_projected_column(
+            &mut columns,
+            Column {
+                name,
+                type_name: source
+                    .map(|column| column.type_name.clone())
+                    .unwrap_or_default(),
+                kind: source.map(|column| column.kind).unwrap_or_default(),
+                nullable: true,
+                primary_key: false,
+            },
+        );
+    }
+    columns
+}
+
+/// One entry per column of a CTE: a name a projection repeats is listed once.
+fn push_projected_column(columns: &mut Vec<Column>, column: Column) {
+    if columns
+        .iter()
+        .any(|known| known.name.eq_ignore_ascii_case(&column.name))
+    {
+        return;
+    }
+    columns.push(column);
+}
+
+/// The items of a projection, split by the commas that are not inside a call.
+fn split_projection<'a, 't>(tokens: &'a [Token<'t>]) -> Vec<&'a [Token<'t>]> {
+    let mut items = Vec::new();
+    let mut depth: usize = 0;
+    let mut start = 0;
+    for (index, token) in tokens.iter().enumerate() {
+        if is_punct(token, "(") {
+            depth += 1;
+        } else if is_punct(token, ")") {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && is_punct(token, ",") {
+            items.push(&tokens[start..index]);
+            start = index + 1;
+        }
+    }
+    if start < tokens.len() {
+        items.push(&tokens[start..]);
+    }
+    items
+}
+
+/// The qualifier of a `t.*` projection item.
+fn star_qualifier(item: &[Token<'_>]) -> Option<String> {
+    (item.len() == 3
+        && matches!(item[0].kind, TokenKind::Word | TokenKind::Quoted)
+        && is_punct(&item[1], ".")
+        && is_punct(&item[2], "*"))
+    .then(|| name_of(&item[0]))
+}
+
+/// The name one projection item yields: the alias it gives, or its own name.
+fn projection_name(item: &[Token<'_>]) -> Option<String> {
+    if let Some(alias) = top_level_alias(item) {
+        return Some(alias);
+    }
+    if item.len() == 1 && matches!(item[0].kind, TokenKind::Word | TokenKind::Quoted) {
+        return Some(name_of(&item[0]));
+    }
+    if item.len() == 3 && is_punct(&item[1], ".") {
+        return matches!(item[2].kind, TokenKind::Word | TokenKind::Quoted)
+            .then(|| name_of(&item[2]));
+    }
+    None
+}
+
+/// The alias of an `expression AS alias` item, at the depth of the item.
+fn top_level_alias(item: &[Token<'_>]) -> Option<String> {
+    let mut depth: usize = 0;
+    for (index, token) in item.iter().enumerate() {
+        if is_punct(token, "(") {
+            depth += 1;
+        } else if is_punct(token, ")") {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && is_word_text(token, "as") {
+            return item
+                .get(index + 1)
+                .filter(|token| matches!(token.kind, TokenKind::Word | TokenKind::Quoted))
+                .map(name_of);
+        }
+    }
+    None
+}
+
+/// The names between the parentheses of a column list and the index after the closing one.
+fn name_list(tokens: &[Token<'_>], open: usize) -> (Vec<String>, usize) {
+    let Some(close) = closing_paren(tokens, open) else {
+        return (Vec::new(), open + 1);
+    };
+    let names = tokens[open + 1..close]
+        .iter()
+        .filter(|token| matches!(token.kind, TokenKind::Word | TokenKind::Quoted))
+        .map(name_of)
+        .collect();
+    (names, close + 1)
+}
+
+/// The index of the parenthesis that closes the one at `open`.
+fn closing_paren(tokens: &[Token<'_>], open: usize) -> Option<usize> {
+    let mut depth = 0;
+    for (index, token) in tokens.iter().enumerate().skip(open) {
+        if is_punct(token, "(") {
+            depth += 1;
+        } else if is_punct(token, ")") {
+            depth -= 1;
+            if depth == 0 {
+                return Some(index);
+            }
+        }
+    }
+    None
+}
+
+/// The conditions that join the table of the nearest `JOIN` before the caret with the
+/// tables to its left, written from the foreign keys of the loaded schema. The window
+/// shows them in front of the columns.
+fn foreign_key_conditions(
+    query: &[Token<'_>],
+    caret: usize,
+    tables: &[Table],
+    ctes: &[Table],
+    default_schema: Option<&str>,
+) -> Vec<SqlSuggestion> {
+    let Some(on) = query
+        .iter()
+        .rposition(|token| token.start < caret && is_word_text(token, "on"))
+    else {
+        return Vec::new();
+    };
+    // Another clause after the `ON` means the caret has left its condition.
+    if query[on + 1..]
+        .iter()
+        .take_while(|token| token.start < caret)
+        .any(is_clause_word)
+    {
+        return Vec::new();
+    }
+    let Some(join) = query[..on]
+        .iter()
+        .rposition(|token| is_word_text(token, "join"))
+    else {
+        return Vec::new();
+    };
+    let uses = table_uses(query);
+    let join_start = query[join].start;
+    let Some(right_use) = uses
+        .iter()
+        .filter(|table_use| table_use.name_start > join_start)
+        .min_by_key(|table_use| table_use.name_start)
+    else {
+        return Vec::new();
+    };
+    let Some(right) = lookup(
+        tables,
+        ctes,
+        right_use.schema.as_deref(),
+        &right_use.name,
+        default_schema,
+    ) else {
+        return Vec::new();
+    };
+    let right_ref = qualifier_of(right_use);
+    let mut conditions = Vec::new();
+    for left_use in uses
+        .iter()
+        .filter(|table_use| table_use.name_start < right_use.name_start)
+    {
+        let Some(left) = lookup(
+            tables,
+            ctes,
+            left_use.schema.as_deref(),
+            &left_use.name,
+            default_schema,
+        ) else {
+            continue;
+        };
+        let left_ref = qualifier_of(left_use);
+        for foreign_key in &left.foreign_keys {
+            if same_table_name(&foreign_key.referenced_table, &right_use.name)
+                && let Some(condition) = join_condition(
+                    &left_ref,
+                    &foreign_key.columns,
+                    &right_ref,
+                    &foreign_key.referenced_columns,
+                )
+            {
+                conditions.push(condition_suggestion(condition));
+            }
+        }
+        for foreign_key in &right.foreign_keys {
+            if same_table_name(&foreign_key.referenced_table, &left_use.name)
+                && let Some(condition) = join_condition(
+                    &left_ref,
+                    &foreign_key.referenced_columns,
+                    &right_ref,
+                    &foreign_key.columns,
+                )
+            {
+                conditions.push(condition_suggestion(condition));
+            }
+        }
+    }
+    conditions
+}
+
+fn join_condition(
+    left: &str,
+    left_columns: &[String],
+    right: &str,
+    right_columns: &[String],
+) -> Option<String> {
+    if left_columns.is_empty() || left_columns.len() != right_columns.len() {
+        return None;
+    }
+    let pairs: Vec<String> = left_columns
+        .iter()
+        .zip(right_columns)
+        .map(|(left_column, right_column)| format!("{left}.{left_column} = {right}.{right_column}"))
+        .collect();
+    Some(pairs.join(" AND "))
+}
+
+fn condition_suggestion(label: String) -> SqlSuggestion {
+    SqlSuggestion {
+        label,
+        kind: SuggestionKind::Keyword,
+        detail: "FK condition".to_owned(),
+    }
+}
+
+/// The name the condition writes before the dot: the alias of the reference, or its table.
+fn qualifier_of(table_use: &TableUse) -> String {
+    table_use
+        .alias
+        .clone()
+        .unwrap_or_else(|| table_use.name.clone())
+}
+
+/// Whether two names of a foreign key and a reference are the same table, with or without
+/// a schema in front of the name.
+fn same_table_name(left: &str, right: &str) -> bool {
+    fn last(name: &str) -> &str {
+        name.rsplit('.').next().unwrap_or(name)
+    }
+    last(left).eq_ignore_ascii_case(last(right))
+}
+
+/// Whether the word starts a clause of a statement rather than a place of an expression.
+fn is_clause_word(token: &Token<'_>) -> bool {
+    matches!(
+        word_upper(token).as_deref(),
+        Some(
+            "SELECT"
+                | "FROM"
+                | "WHERE"
+                | "GROUP"
+                | "ORDER"
+                | "HAVING"
+                | "JOIN"
+                | "ON"
+                | "SET"
+                | "VALUES"
+                | "INTO"
+                | "UPDATE"
+                | "LIMIT"
+                | "OFFSET"
+                | "UNION"
+                | "EXCEPT"
+                | "INTERSECT"
+        )
+    )
 }
 
 /// The table references of a statement: the names after `FROM`, `JOIN`, `INTO` and
@@ -988,6 +1531,7 @@ pub(crate) const KEYWORDS: &[&str] = &[
     "ORDER",
     "OUTER",
     "PRIMARY",
+    "RECURSIVE",
     "REFERENCES",
     "RIGHT",
     "ROLLBACK",
@@ -1111,7 +1655,7 @@ const SQLSERVER_FUNCTIONS: &[&str] = &["GETDATE", "ISNULL", "LEN", "NEWID", "STR
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::schema::{Column, ColumnKind};
+    use crate::schema::{Column, ColumnKind, ForeignKey};
 
     fn column(name: &str, type_name: &str) -> Column {
         Column {
@@ -1146,6 +1690,28 @@ mod tests {
                 columns: vec![column("NAME", "VARCHAR")],
                 ..table("OWNER_NAMES", &[])
             },
+        ]
+    }
+
+    /// Two tables one of which points at the other, with the columns of a small shop.
+    fn shop() -> Vec<Table> {
+        let mut orders = table(
+            "ORDERS",
+            &[
+                ("ID", "INTEGER"),
+                ("CUSTOMER_ID", "INTEGER"),
+                ("TOTAL", "DECIMAL"),
+            ],
+        );
+        orders.foreign_keys.push(ForeignKey {
+            name: "FK_ORDERS_CUSTOMERS".into(),
+            columns: vec!["CUSTOMER_ID".into()],
+            referenced_table: "CUSTOMERS".into(),
+            referenced_columns: vec!["ID".into()],
+        });
+        vec![
+            orders,
+            table("CUSTOMERS", &[("ID", "INTEGER"), ("NAME", "VARCHAR")]),
         ]
     }
 
@@ -1290,5 +1856,187 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn after_from_the_caret_offers_the_ctes_of_the_statement() {
+        let text = "WITH big AS (SELECT * FROM OWNERS) SELECT * FROM ";
+        assert_eq!(context(text, text.len()), SqlContext::Objects);
+        let suggestions = complete(text, text.len(), &owners(), Dialect::H2, Some("PUBLIC"));
+        assert_eq!(suggestions[0].label, "big");
+        assert_eq!(suggestions[0].kind, SuggestionKind::View);
+        assert_eq!(suggestions[0].detail, "view");
+        assert!(
+            problems(text, &owners(), Dialect::H2, Some("PUBLIC")).is_empty(),
+            "{:?}",
+            problems(text, &owners(), Dialect::H2, Some("PUBLIC"))
+        );
+    }
+
+    #[test]
+    fn a_cte_without_a_column_list_takes_the_columns_of_its_projection() {
+        let text = "WITH summary AS (SELECT o.id, o.name AS title FROM OWNERS o) SELECT summary.";
+        let suggestions = complete(text, text.len(), &owners(), Dialect::H2, Some("PUBLIC"));
+        // The names of a CTE are the ones the statement writes, not the base schema's case.
+        assert_eq!(labels(&suggestions), ["id", "title"]);
+        assert!(
+            problems(
+                "WITH summary AS (SELECT o.id, o.name AS title FROM OWNERS o) SELECT title FROM summary",
+                &owners(),
+                Dialect::H2,
+                Some("PUBLIC")
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_cte_with_a_star_takes_every_column_of_its_table() {
+        let text = "WITH big AS (SELECT * FROM OWNERS) SELECT * FROM big b WHERE b.";
+        let suggestions = complete(text, text.len(), &owners(), Dialect::H2, Some("PUBLIC"));
+        assert_eq!(labels(&suggestions), ["ID", "NAME"]);
+    }
+
+    #[test]
+    fn a_cte_with_a_column_list_names_its_own_columns() {
+        let text =
+            "WITH recent(a, b) AS (SELECT id, name FROM OWNERS) SELECT * FROM recent r WHERE r.";
+        let suggestions = complete(text, text.len(), &owners(), Dialect::H2, Some("PUBLIC"));
+        assert_eq!(labels(&suggestions), ["a", "b"]);
+        assert!(
+            problems(
+                "WITH recent(a, b) AS (SELECT id, name FROM OWNERS) SELECT a FROM recent",
+                &owners(),
+                Dialect::H2,
+                Some("PUBLIC")
+            )
+            .is_empty()
+        );
+        let found = problems(
+            "WITH recent(a, b) AS (SELECT id, name FROM OWNERS) SELECT nope FROM recent",
+            &owners(),
+            Dialect::H2,
+            Some("PUBLIC"),
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].message, "Unable to resolve column 'nope'");
+    }
+
+    #[test]
+    fn a_recursive_cte_is_a_table_with_the_names_of_its_column_list() {
+        let text = "WITH RECURSIVE nums(n) AS (SELECT 1) SELECT * FROM nums WHERE nums.";
+        let suggestions = complete(text, text.len(), &owners(), Dialect::H2, Some("PUBLIC"));
+        assert_eq!(labels(&suggestions), ["n"]);
+        assert!(
+            problems(
+                "WITH RECURSIVE x(n) AS (SELECT 1) SELECT n FROM x",
+                &owners(),
+                Dialect::H2,
+                Some("PUBLIC")
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_join_on_offers_the_foreign_key_condition_first() {
+        let text = "SELECT * FROM ORDERS o JOIN CUSTOMERS c ON ";
+        let suggestions = complete(text, text.len(), &shop(), Dialect::H2, None);
+        assert_eq!(suggestions[0].label, "o.CUSTOMER_ID = c.ID");
+        assert_eq!(suggestions[0].kind, SuggestionKind::Keyword);
+        assert_eq!(suggestions[0].detail, "FK condition");
+        // The columns of both tables stay below the condition.
+        let labels = labels(&suggestions);
+        assert!(labels.contains(&"NAME"), "{labels:?}");
+        assert!(labels.contains(&"TOTAL"), "{labels:?}");
+
+        let text = "SELECT * FROM CUSTOMERS c JOIN ORDERS o ON ";
+        let suggestions = complete(text, text.len(), &shop(), Dialect::H2, None);
+        assert_eq!(suggestions[0].label, "c.ID = o.CUSTOMER_ID");
+    }
+
+    #[test]
+    fn a_join_on_without_a_foreign_key_has_no_condition() {
+        let text = "SELECT * FROM OWNERS o JOIN TYPES t ON ";
+        let suggestions = complete(text, text.len(), &owners(), Dialect::H2, None);
+        assert!(
+            suggestions
+                .iter()
+                .all(|suggestion| suggestion.detail != "FK condition"),
+            "{suggestions:?}"
+        );
+        assert!(labels(&suggestions).contains(&"LABEL"));
+    }
+
+    #[test]
+    fn insert_into_offers_and_checks_the_columns_of_its_table() {
+        let text = "INSERT INTO OWNERS (";
+        let suggestions = complete(text, text.len(), &owners(), Dialect::H2, Some("PUBLIC"));
+        assert!(labels(&suggestions).contains(&"ID"), "{suggestions:?}");
+        assert!(labels(&suggestions).contains(&"NAME"), "{suggestions:?}");
+        let text = "INSERT INTO OWNERS (ID, N";
+        let suggestions = complete(text, text.len(), &owners(), Dialect::H2, Some("PUBLIC"));
+        assert!(labels(&suggestions).contains(&"NAME"), "{suggestions:?}");
+
+        assert!(
+            problems(
+                "INSERT INTO OWNERS (ID, NAME) VALUES (1, 'owner')",
+                &owners(),
+                Dialect::H2,
+                Some("PUBLIC")
+            )
+            .is_empty()
+        );
+        let found = problems(
+            "INSERT INTO OWNERS (ID, NOPE) VALUES (1, 'owner')",
+            &owners(),
+            Dialect::H2,
+            Some("PUBLIC"),
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].message, "Unable to resolve column 'NOPE'");
+    }
+
+    #[test]
+    fn update_set_offers_and_checks_the_columns_of_its_table() {
+        let text = "UPDATE OWNERS SET ";
+        let suggestions = complete(text, text.len(), &owners(), Dialect::H2, Some("PUBLIC"));
+        assert!(labels(&suggestions).contains(&"ID"), "{suggestions:?}");
+        assert!(labels(&suggestions).contains(&"NAME"), "{suggestions:?}");
+
+        let text = "UPDATE OWNERS o SET o.";
+        let suggestions = complete(text, text.len(), &owners(), Dialect::H2, Some("PUBLIC"));
+        assert_eq!(labels(&suggestions), ["ID", "NAME"]);
+
+        let text = "UPDATE OWNERS SET NAME = 'owner', ";
+        let suggestions = complete(text, text.len(), &owners(), Dialect::H2, Some("PUBLIC"));
+        assert!(labels(&suggestions).contains(&"ID"), "{suggestions:?}");
+
+        assert!(
+            problems(
+                "UPDATE OWNERS SET NAME = 'owner'",
+                &owners(),
+                Dialect::H2,
+                Some("PUBLIC")
+            )
+            .is_empty()
+        );
+        assert!(
+            problems(
+                "UPDATE OWNERS o SET o.NAME = 'owner'",
+                &owners(),
+                Dialect::H2,
+                Some("PUBLIC")
+            )
+            .is_empty()
+        );
+        let found = problems(
+            "UPDATE OWNERS SET NOPE = 1",
+            &owners(),
+            Dialect::H2,
+            Some("PUBLIC"),
+        );
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].message, "Unable to resolve column 'NOPE'");
     }
 }

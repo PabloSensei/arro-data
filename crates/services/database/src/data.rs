@@ -497,6 +497,37 @@ impl DataModel {
         self.rows.len() - 1
     }
 
+    /// Adds a copy of the row at `index` below it and returns the index of the copy. The
+    /// columns that tell a row apart keep no value, so an auto-increment key is filled by
+    /// the database and any other key is typed before Submit.
+    pub fn clone_row(&mut self, index: usize) -> Option<usize> {
+        let source = self.rows.get(index)?;
+        let key = self.key();
+        let values = source
+            .values
+            .iter()
+            .enumerate()
+            .map(|(column, cell)| {
+                if key.contains(&column) {
+                    Cell::Unset
+                } else {
+                    cell.clone()
+                }
+            })
+            .collect();
+        let at = index + 1;
+        self.rows.insert(
+            at,
+            DataRow {
+                original: None,
+                values,
+                deleted: false,
+                error: None,
+            },
+        );
+        Some(at)
+    }
+
     /// Marks a row of the table for deletion; a row the user added goes at once.
     pub fn delete_row(&mut self, index: usize) {
         let Some(row) = self.rows.get_mut(index) else {
@@ -1064,6 +1095,23 @@ mod tests {
         assert_eq!(
             plan.error,
             Some(format!("Row {}: the new row has no value", empty + 1))
+        );
+    }
+
+    #[test]
+    fn a_cloned_row_copies_the_other_columns_and_leaves_the_key() {
+        let mut model = model();
+        let at = model.clone_row(0).expect("the row is copied");
+
+        assert_eq!(at, 1, "the copy sits below the row");
+        let row = model.row(at).expect("the copy is in the model");
+        assert_eq!(row.kind(), RowKind::New);
+        assert_eq!(row.cell(0), None, "the key is left for the database");
+        assert_eq!(row.cell(1), Some(&Value::Text("Ann".into())));
+        assert_eq!(row.cell(2), Some(&Value::Integer(30)));
+        assert_eq!(
+            model.plan(Dialect::H2, &table()).statements[0].sql,
+            "INSERT INTO \"PUBLIC\".\"OWNERS\" (\"NAME\", \"AGE\") VALUES ('Ann', 30)"
         );
     }
 

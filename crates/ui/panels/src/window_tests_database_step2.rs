@@ -150,6 +150,14 @@ fn run_statement(cx: &mut TestAppContext, window: WindowHandle<Workspace>) {
     draw(cx, window);
 }
 
+/// Runs the statement at the caret of a console with more than one statement: Ctrl+Enter
+/// asks which part of the text runs, and the first row is the statement at the caret.
+fn run_statement_of_a_script(cx: &mut TestAppContext, window: WindowHandle<Workspace>) {
+    run_statement(cx, window);
+    press(cx, window, "enter");
+    draw(cx, window);
+}
+
 fn summaries(cx: &TestAppContext, panel: &gpui::Entity<DatabasePanel>) -> Vec<String> {
     panel.read_with(cx, |panel, _| {
         panel
@@ -191,7 +199,7 @@ fn a_manual_transaction_keeps_its_rows_until_commit_and_loses_them_on_rollback(
     open_path(cx, window, &console);
 
     press(cx, window, "ctrl-home");
-    run_statement(cx, window);
+    run_statement_of_a_script(cx, window);
     assert_eq!(
         panel.read_with(cx, |panel, _| panel.pending_count(&SourceId::new(SOURCE))),
         1,
@@ -204,7 +212,7 @@ fn a_manual_transaction_keeps_its_rows_until_commit_and_loses_them_on_rollback(
     );
 
     press(cx, window, "down");
-    run_statement(cx, window);
+    run_statement_of_a_script(cx, window);
     let rows = summaries(cx, &panel);
     assert!(
         rows.last()
@@ -228,7 +236,7 @@ fn a_manual_transaction_keeps_its_rows_until_commit_and_loses_them_on_rollback(
     // The same statement in a committed transaction leaves its row.
     open_path(cx, window, &console);
     press(cx, window, "ctrl-home");
-    run_statement(cx, window);
+    run_statement_of_a_script(cx, window);
     assert_eq!(
         panel.read_with(cx, |panel, _| panel.pending_count(&SourceId::new(SOURCE))),
         1
@@ -242,7 +250,7 @@ fn a_manual_transaction_keeps_its_rows_until_commit_and_loses_them_on_rollback(
     );
     open_path(cx, window, &console);
     press(cx, window, "down");
-    run_statement(cx, window);
+    run_statement_of_a_script(cx, window);
     let rows = summaries(cx, &panel);
     assert!(
         rows.last().is_some_and(|summary| summary.contains("1 row")),

@@ -168,8 +168,8 @@ fn label_of(name: &str) -> String {
 }
 
 /// The console of the source, written with `text` and open in a tab. A console opened from
-/// the tree records the database of the selected node; one opened as a file runs on
-/// `default` until the user picks a database.
+/// the tree records the database of the selected node; one opened as a file runs on the
+/// database of the address until the user picks another one.
 fn console_open(
     cx: &mut TestAppContext,
     window: WindowHandle<Workspace>,
@@ -233,8 +233,8 @@ fn the_console_picks_a_database_and_names_it_over_the_run(cx: &mut TestAppContex
     );
     assert_eq!(
         label_of("database-sql-database"),
-        "default",
-        "a console opened as a file runs on the default database"
+        "postgres",
+        "a console opened as a file runs on the database of the address"
     );
 
     click(cx, window, "database-sql-database");
