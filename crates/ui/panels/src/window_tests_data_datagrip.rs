@@ -10,7 +10,7 @@
 #![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use database::{DriverKind, Source, SourceId};
 use ui_kit::gpui;
@@ -20,7 +20,7 @@ use workspace::Workspace;
 use crate::data_window::DataGripRoots;
 use crate::database_datagrip::DataGripImportModal;
 use crate::database_panel::{ActiveDatabase, DatabasePanel};
-use crate::window_tests::{click, draw, press};
+use crate::window_tests::{buffer_of, click, draw, editor_of, open_path, press};
 use crate::window_tests_data::open_data_window;
 use crate::window_tests_run::wait_for;
 
@@ -216,12 +216,29 @@ fn found_consoles_open_the_import_window_and_are_written_to_the_chosen_source(
         .join("database")
         .join("console")
         .join("analytics");
-    assert_eq!(
-        fs::read_to_string(folder.join("console.sql")).unwrap(),
-        "SELECT 1;\n"
+    let first = folder.join("datagrip-console.sql");
+    let second = folder.join("datagrip-console-1.sql");
+    assert_eq!(fs::read_to_string(&first).unwrap(), "SELECT 1;\n");
+    assert_eq!(fs::read_to_string(&second).unwrap(), "SELECT 2;\n");
+    let tabs: Vec<PathBuf> = window
+        .read_with(cx, |workspace, _| {
+            workspace.open_tabs().into_iter().flatten().collect()
+        })
+        .unwrap();
+    assert!(
+        tabs.contains(&first) && tabs.contains(&second),
+        "both imported consoles open in tabs: {tabs:?}"
     );
     assert_eq!(
-        fs::read_to_string(folder.join("console-2.sql")).unwrap(),
+        window
+            .read_with(cx, |workspace, _| workspace.active_path())
+            .unwrap(),
+        Some(second.clone()),
+        "the imported console is the active tab"
+    );
+    assert_eq!(buffer_of(cx, &editor_of(cx, window, &first)), "SELECT 1;\n");
+    assert_eq!(
+        buffer_of(cx, &editor_of(cx, window, &second)),
         "SELECT 2;\n"
     );
 
@@ -268,6 +285,220 @@ fn found_consoles_open_the_import_window_and_are_written_to_the_chosen_source(
             .unwrap()
             > serial,
         "the changed console shows the notice again"
+    );
+}
+
+#[gpui::test]
+fn a_console_without_a_source_name_targets_the_active_console_source(cx: &mut TestAppContext) {
+    let data = datagrip_fixture("data-datagrip-active-root");
+    let state = test_support::TempDir::new("data-datagrip-active-state");
+    let window = open(cx, state.path());
+    let panel = panel(cx);
+    panel.update(cx, |panel, cx| {
+        panel.sources_for_test(
+            vec![
+                source("analytics", "Analytics"),
+                source("owners", "PetClinic"),
+            ],
+            cx,
+        );
+        panel.select_source_for_test(None, cx);
+    });
+    draw(cx, window);
+
+    let owners = SourceId::new("owners");
+    let active_console = database::new_console(state.path(), &owners).unwrap();
+    open_path(cx, window, &active_console);
+    draw(cx, window);
+    assert_eq!(
+        panel.read_with(cx, |panel, _| {
+            panel.preferred_import_source(Some(active_console.as_path()))
+        }),
+        Some(owners.clone()),
+        "without a selected source the active console picks the target"
+    );
+    panel.update(cx, |panel, cx| {
+        panel.select_source_for_test(Some(SourceId::new("analytics")), cx);
+    });
+    assert_eq!(
+        panel.read_with(cx, |panel, _| {
+            panel.preferred_import_source(Some(active_console.as_path()))
+        }),
+        Some(SourceId::new("analytics")),
+        "the selected source wins over the active console"
+    );
+    panel.update(cx, |panel, cx| panel.select_source_for_test(None, cx));
+
+    let roots = vec![data.path().to_path_buf()];
+    panel.update(cx, |panel, cx| {
+        panel.check_datagrip_consoles(roots, cx);
+    });
+    draw(cx, window);
+    click(cx, window, "notification-action");
+    draw(cx, window);
+    let modal = modal_of(cx, window).expect("the Import DataGrip Consoles window is open");
+    assert_eq!(
+        modal.read_with(cx, |modal, _| modal.target_for_test()),
+        Some(owners.clone()),
+        "a console without a matching name starts at the source of the active console, not the first source"
+    );
+    assert!(on_screen(cx, window, "datagrip-source"));
+
+    click(cx, window, "datagrip-import-confirm");
+    cx.run_until_parked();
+    draw(cx, window);
+    assert!(modal_of(cx, window).is_none());
+    let folder = state.path().join("database").join("console").join("owners");
+    let first = folder.join("datagrip-console.sql");
+    let second = folder.join("datagrip-console-1.sql");
+    assert!(first.is_file());
+    assert!(second.is_file());
+    assert!(
+        !state
+            .path()
+            .join("database")
+            .join("console")
+            .join("analytics")
+            .exists(),
+        "the first source stays empty"
+    );
+    let tabs: Vec<PathBuf> = window
+        .read_with(cx, |workspace, _| {
+            workspace.open_tabs().into_iter().flatten().collect()
+        })
+        .unwrap();
+    assert!(tabs.contains(&first) && tabs.contains(&second));
+    assert_eq!(
+        window
+            .read_with(cx, |workspace, _| workspace.active_path())
+            .unwrap(),
+        Some(second.clone()),
+        "the imported console opens as the active tab"
+    );
+    assert_eq!(
+        buffer_of(cx, &editor_of(cx, window, &second)),
+        "SELECT 2;\n"
+    );
+}
+
+#[gpui::test]
+fn already_imported_consoles_show_in_the_command_window_and_can_be_imported_again(
+    cx: &mut TestAppContext,
+) {
+    let data = datagrip_fixture("data-datagrip-repeat-root");
+    let state = test_support::TempDir::new("data-datagrip-repeat-state");
+    let window = open(cx, state.path());
+    let panel = panel(cx);
+    panel.update(cx, |panel, cx| {
+        panel.sources_for_test(
+            vec![
+                source("owners", "PetClinic"),
+                source("analytics", "Analytics"),
+            ],
+            cx,
+        );
+    });
+    draw(cx, window);
+    let roots = vec![data.path().to_path_buf()];
+    panel.update(cx, |panel, cx| {
+        panel.check_datagrip_consoles(roots, cx);
+    });
+    draw(cx, window);
+
+    click(cx, window, "notification-action");
+    draw(cx, window);
+    let modal = modal_of(cx, window).expect("the Import DataGrip Consoles window is open");
+    assert_eq!(
+        modal.read_with(cx, |modal, _| modal.target_for_test()),
+        Some(SourceId::new("owners"))
+    );
+    click(cx, window, "datagrip-import-confirm");
+    cx.run_until_parked();
+    draw(cx, window);
+    assert!(modal_of(cx, window).is_none());
+    let owners = state.path().join("database").join("console").join("owners");
+    assert_eq!(
+        fs::read_to_string(owners.join("datagrip-console.sql")).unwrap(),
+        "SELECT 1;\n"
+    );
+    assert_eq!(
+        fs::read_to_string(owners.join("datagrip-console-1.sql")).unwrap(),
+        "SELECT 2;\n"
+    );
+    assert!(
+        panel
+            .read_with(cx, |panel, _| panel.datagrip_consoles_for_test())
+            .is_empty()
+    );
+
+    window
+        .update(cx, |workspace, window, cx| {
+            assert!(workspace.run_command("database.import_datagrip", window, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    draw(cx, window);
+    let modal =
+        modal_of(cx, window).expect("the command opens the Import DataGrip Consoles window");
+    assert_eq!(
+        modal.read_with(cx, |modal, _| modal.names_for_test()),
+        ["console", "console 1"],
+        "the window lists the already imported consoles too"
+    );
+    assert_eq!(
+        modal.read_with(cx, |modal, _| modal.imported_for_test()),
+        [true, true]
+    );
+    assert_eq!(
+        modal.read_with(cx, |modal, _| modal.selected_for_test()),
+        [false, false],
+        "imported consoles are not checked by default"
+    );
+    assert!(!modal.read_with(cx, |modal, _| modal.can_import_for_test()));
+
+    click(cx, window, "datagrip-select-all");
+    draw(cx, window);
+    assert_eq!(
+        modal.read_with(cx, |modal, _| modal.selected_for_test()),
+        [true, true]
+    );
+    click(cx, window, "datagrip-source");
+    draw(cx, window);
+    assert!(on_screen(cx, window, "datagrip-source-1"));
+    click(cx, window, "datagrip-source-1");
+    draw(cx, window);
+    assert_eq!(
+        modal.read_with(cx, |modal, _| modal.target_for_test()),
+        Some(SourceId::new("analytics"))
+    );
+    click(cx, window, "datagrip-import-confirm");
+    cx.run_until_parked();
+    draw(cx, window);
+    assert!(modal_of(cx, window).is_none());
+    let analytics = state
+        .path()
+        .join("database")
+        .join("console")
+        .join("analytics");
+    let first = analytics.join("datagrip-console.sql");
+    let second = analytics.join("datagrip-console-1.sql");
+    assert_eq!(fs::read_to_string(&first).unwrap(), "SELECT 1;\n");
+    assert_eq!(fs::read_to_string(&second).unwrap(), "SELECT 2;\n");
+    assert_eq!(
+        fs::read_to_string(owners.join("datagrip-console.sql")).unwrap(),
+        "SELECT 1;\n",
+        "the console files of the first source stay"
+    );
+    let status = panel
+        .read_with(cx, |panel, _| panel.status_for_test())
+        .expect("the repeated import sets the status");
+    assert_eq!(status, "Imported 2 DataGrip console(s) into Analytics.");
+    assert_eq!(
+        window
+            .read_with(cx, |workspace, _| workspace.active_path())
+            .unwrap(),
+        Some(second),
+        "the console of the repeated import opens as the active tab"
     );
 }
 

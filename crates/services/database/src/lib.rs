@@ -96,9 +96,9 @@ pub use sources::{
     ConsoleFile, DownloadProgress, Driver, DriverKind, DriverPackage, Secret, Source, SourceId,
     SourceStore, Suggestion, Support, VendorTemplate, console_display_title, console_number,
     console_path, delete_console_file, duplicate_console_file, ensure_console, list_all_consoles,
-    list_consoles, new_console, next_console_path, points_elsewhere, rename_console_file,
-    running_parameter, sanitize_console_stem, source_of_console, split_password, state_folder,
-    url_for_database,
+    list_consoles, new_console, next_console_path, next_named_console_path, points_elsewhere,
+    rename_console_file, running_parameter, sanitize_console_stem, source_of_console,
+    split_password, state_folder, url_for_database,
 };
 
 /// How many rows one message carries before the console asks for the next one.
@@ -172,5 +172,6 @@ pub use statement_scope::{
 mod bookmarks;
 pub use bookmarks::{BookmarkStore, SavedQuery};
 pub use datagrip::{
-    DataGripConsole, default_roots, discover_consoles, import_consoles, pending_consoles,
+    DataGripConsole, default_roots, discover_consoles, import_consoles, imported_ids,
+    pending_consoles,
 };

@@ -12,12 +12,14 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::sources::{SourceId, new_console, state_folder};
+use crate::sources::{SourceId, next_named_console_path, state_folder};
 
 /// The prefix of the configuration folders of DataGrip.
 const ROOT_PREFIX: &str = "DataGrip";
 /// The file of the hashes of the consoles that were imported.
 const IMPORT_FILE: &str = "datagrip-import.json";
+/// The prefix of the console files that the import writes.
+const CONSOLE_STEM_PREFIX: &str = "datagrip-";
 
 /// One console of DataGrip: its SQL text and the source it belonged to, when one matched.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -147,6 +149,11 @@ pub fn pending_consoles(roots: &[PathBuf], state_dir: &Path) -> Vec<DataGripCons
         .collect()
 }
 
+/// The ids of the consoles that were imported before. A missing or broken store is empty.
+pub fn imported_ids(state_dir: &Path) -> HashSet<String> {
+    load_store(state_dir).into_keys().collect()
+}
+
 /// Writes every console as a new console file of the source and remembers its hash.
 pub fn import_consoles(
     state_dir: &Path,
@@ -156,13 +163,14 @@ pub fn import_consoles(
     let mut store = load_store(state_dir);
     let mut paths = Vec::with_capacity(consoles.len());
     for console in consoles {
-        let path = match new_console(state_dir, source) {
-            Ok(path) => path,
-            Err(error) => {
-                let _ = save_store(state_dir, &store);
-                return Err(error);
-            }
-        };
+        let stem = console_stem(&console.name);
+        let path = next_named_console_path(state_dir, source, &stem);
+        if let Some(directory) = path.parent()
+            && let Err(error) = fs::create_dir_all(directory)
+        {
+            let _ = save_store(state_dir, &store);
+            return Err(error);
+        }
         if let Err(error) = fs::write(&path, console.sql.as_bytes()) {
             let _ = save_store(state_dir, &store);
             return Err(error);
@@ -172,6 +180,26 @@ pub fn import_consoles(
     }
     save_store(state_dir, &store)?;
     Ok(paths)
+}
+
+/// The stem of the console file of an imported console: a safe name with the `datagrip-`
+/// prefix, where `console` becomes `datagrip-console` and `console 1` becomes
+/// `datagrip-console-1`. A name with nothing to keep also becomes `datagrip-console`.
+fn console_stem(name: &str) -> String {
+    let mut tail = String::new();
+    for character in name.chars() {
+        if character.is_alphanumeric() || character == '_' {
+            tail.push(character);
+        } else if !tail.is_empty() && !tail.ends_with('-') {
+            tail.push('-');
+        }
+    }
+    let tail = tail.trim_end_matches('-');
+    if tail.is_empty() {
+        format!("{CONSOLE_STEM_PREFIX}console")
+    } else {
+        format!("{CONSOLE_STEM_PREFIX}{tail}")
+    }
 }
 
 /// The FNV-1a hash of the SQL text, as 16 lower-case hex digits.
@@ -566,7 +594,10 @@ mod tests {
             .join("imported");
         assert_eq!(
             paths,
-            vec![folder.join("console.sql"), folder.join("console-2.sql")]
+            vec![
+                folder.join("datagrip-console.sql"),
+                folder.join("datagrip-console-1.sql")
+            ]
         );
         assert_eq!(
             fs::read_to_string(&paths[0]).unwrap(),
@@ -597,7 +628,7 @@ mod tests {
         assert_eq!(pending[0].sql, "SELECT * FROM users WHERE active;\n");
 
         let again = import_consoles(state.path(), &source, &pending).unwrap();
-        assert_eq!(again, vec![folder.join("console-3.sql")]);
+        assert_eq!(again, vec![folder.join("datagrip-console-2.sql")]);
         assert_eq!(
             fs::read_to_string(&again[0]).unwrap(),
             "SELECT * FROM users WHERE active;\n"
@@ -607,6 +638,72 @@ mod tests {
             fs::read_to_string(&changed).unwrap(),
             "SELECT * FROM users WHERE active;\n"
         );
+    }
+
+    #[test]
+    fn imported_consoles_get_readable_names_and_a_repeat_import_never_overwrites() {
+        let directory = fixture();
+        let state = TempDir::new("database-datagrip-names");
+        let root = directory.path().to_path_buf();
+        let roots = vec![root];
+        let source = SourceId::new("imported");
+        let folder = state
+            .path()
+            .join("database")
+            .join("console")
+            .join("imported");
+        let consoles = discover_consoles(&roots);
+        assert_eq!(
+            consoles
+                .iter()
+                .map(|console| console_stem(&console.name))
+                .collect::<Vec<_>>(),
+            vec![
+                "datagrip-console".to_owned(),
+                "datagrip-console-1".to_owned()
+            ]
+        );
+        assert_eq!(console_stem(""), "datagrip-console");
+        assert_eq!(console_stem("  "), "datagrip-console");
+        assert_eq!(console_stem("my/query:1"), "datagrip-my-query-1");
+
+        let paths = import_consoles(state.path(), &source, &[consoles[0].clone()]).unwrap();
+        assert_eq!(paths, vec![folder.join("datagrip-console.sql")]);
+        let imported = imported_ids(state.path());
+        assert_eq!(imported.len(), 1);
+        assert!(imported.contains(&consoles[0].id));
+        assert!(!imported.contains(&consoles[1].id));
+        assert_eq!(
+            ids(&pending_consoles(&roots, state.path())),
+            vec![consoles[1].id.clone()]
+        );
+
+        let again = import_consoles(state.path(), &source, &[consoles[0].clone()]).unwrap();
+        assert_eq!(again, vec![folder.join("datagrip-console-2.sql")]);
+        assert_eq!(
+            fs::read_to_string(&paths[0]).unwrap(),
+            "SELECT * FROM users;\n",
+            "the earlier console file is kept"
+        );
+        assert_eq!(
+            fs::read_to_string(&again[0]).unwrap(),
+            "SELECT * FROM users;\n"
+        );
+        assert!(
+            pending_consoles(&roots, state.path())
+                .iter()
+                .all(|console| console.id != consoles[0].id)
+        );
+        assert!(imported_ids(state.path()).contains(&consoles[0].id));
+
+        let broken = TempDir::new("database-datagrip-broken-store");
+        write(
+            &broken.path().join("database").join(IMPORT_FILE),
+            "{not json",
+        );
+        assert!(imported_ids(broken.path()).is_empty());
+        let missing = TempDir::new("database-datagrip-missing-store");
+        assert!(imported_ids(missing.path()).is_empty());
     }
 
     #[test]

@@ -42,7 +42,7 @@
 </p>
 
 > [!NOTE]
-> **Arro Data `0.4.0`** brings smart database search: fuzzy, token and camelCase matching (`test_table` finds `TEST_DATA_BASE_TABLE`), type-to-search in the Database tree that opens the best match on `Enter`, and a **Database** group in **Search Everywhere** on `Double Shift` beside files, symbols, actions, and settings. It also imports the SQL consoles of DataGrip on startup or from the source menu (a notice with `Import…`, a console picker, the target source, and no repeated imports), and adds the **SQL Consoles** tool window on the left stripe with every open console and the active one highlighted. Bug reports and feedback are welcome.
+> **Arro Data `0.4.1`** brings smart database search: fuzzy, token and camelCase matching (`test_table` finds `TEST_DATA_BASE_TABLE`), type-to-search in the Database tree that opens the best match on `Enter`, and a **Database** group in **Search Everywhere** on `Double Shift` beside files, symbols, actions, and settings. It also imports the SQL consoles of DataGrip on startup or from the source menu (a notice with `Import…`, a console picker, the target source, and no repeated imports), and adds the **SQL Consoles** tool window on the left stripe with every open console and the active one highlighted. The 0.4.1 patch adds database management actions (`New Schema…`, `Rename Database…`, `Drop Database…`) to the database node context menu with target-database-aware schema/table forms, and fixes DataGrip import to target the selected or active-console source, name imported consoles `datagrip-*`, open them as tabs, and list already-imported consoles for re-import into another source. Bug reports and feedback are welcome.
 
 ## Why Arro Data
 

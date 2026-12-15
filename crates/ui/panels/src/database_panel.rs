@@ -557,6 +557,9 @@ impl ManageKind {
 pub(crate) struct ManageDialog {
     pub(crate) source: SourceId,
     pub(crate) kind: ManageKind,
+    /// The database of the source the statement runs against: the database node the form
+    /// was opened on. `None` is the database of the source address.
+    pub(crate) database: Option<String>,
     /// The name the form began with: the old name of a rename, or the name of a drop.
     pub(crate) initial: String,
     /// The name the user typed: the new name of a create or a rename, or the name to drop.
@@ -1459,6 +1462,20 @@ impl DatabasePanel {
     /// The source the tree has selected, when one is.
     pub(crate) fn selected_source_id(&self) -> Option<SourceId> {
         self.selected.clone()
+    }
+
+    /// The source the Import DataGrip Consoles window prefers: the selected source, then
+    /// the source of the active console, then the first source.
+    pub(crate) fn preferred_import_source(&self, active_path: Option<&Path>) -> Option<SourceId> {
+        let known = |id: &SourceId| self.sources.iter().any(|source| &source.id == id);
+        self.selected_source_id()
+            .filter(known)
+            .or_else(|| {
+                active_path
+                    .and_then(|path| database::source_of_console(&self.state_dir, path))
+                    .filter(known)
+            })
+            .or_else(|| self.sources.first().map(|source| source.id.clone()))
     }
 
     /// The sources that the files of the project suggest.
@@ -2467,6 +2484,14 @@ impl DatabasePanel {
         dialog.statement(self.dialect_of(&dialog.source)).ok()
     }
 
+    /// The database the Manage form targets, for the window tests.
+    #[cfg(all(test, windows))]
+    pub(crate) fn manage_database_for_test(&self) -> Option<String> {
+        self.manage
+            .as_ref()
+            .and_then(|dialog| dialog.database.clone())
+    }
+
     /// The plans of the result tabs, for the window tests of Explain Plan.
     #[cfg(test)]
     pub(crate) fn plans_for_test(&self) -> Vec<(String, Option<ExplainPlan>)> {
@@ -2618,6 +2643,17 @@ impl DatabasePanel {
     pub(crate) fn sources_for_test(&mut self, sources: Vec<Source>, cx: &mut Context<Self>) {
         self.selected = sources.first().map(|source| source.id.clone());
         self.sources = sources;
+        cx.notify();
+    }
+
+    /// Sets or clears the selected source, for the window tests.
+    #[cfg(test)]
+    pub(crate) fn select_source_for_test(
+        &mut self,
+        source: Option<SourceId>,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected = source;
         cx.notify();
     }
 
@@ -3040,32 +3076,47 @@ impl DatabasePanel {
         cx.notify();
     }
 
-    /// Opens the Import DataGrip Consoles window with the consoles that still wait to be
-    /// imported.
+    /// Opens the Import DataGrip Consoles window with every console that DataGrip has and
+    /// marks the pending and already imported ones.
     pub(crate) fn show_datagrip_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(handle) = window.window_handle().downcast::<Workspace>() {
             self.window = Some(handle);
         }
-        let consoles = if self.datagrip_roots.is_empty() {
-            self.datagrip_consoles.clone()
+        let (consoles, pending_ids) = if self.datagrip_roots.is_empty() {
+            let consoles = self.datagrip_consoles.clone();
+            let pending = consoles.iter().map(|console| console.id.clone()).collect();
+            (consoles, pending)
         } else {
-            database::datagrip::pending_consoles(&self.datagrip_roots, &self.state_dir)
+            let consoles = database::datagrip::discover_consoles(&self.datagrip_roots);
+            let pending =
+                database::datagrip::pending_consoles(&self.datagrip_roots, &self.state_dir);
+            self.datagrip_consoles = pending.clone();
+            let pending_ids = pending.into_iter().map(|console| console.id).collect();
+            (consoles, pending_ids)
         };
-        self.datagrip_consoles = consoles.clone();
+        let imported_ids = database::datagrip::imported_ids(&self.state_dir);
         self.show_modal_later(cx, move |panel, workspace, window, cx| {
-            DataGripImportModal::show(panel, consoles, workspace, window, cx)
+            DataGripImportModal::show(
+                panel,
+                consoles,
+                pending_ids,
+                imported_ids,
+                workspace,
+                window,
+                cx,
+            )
         });
         cx.notify();
     }
 
     /// Writes the chosen consoles as new consoles of the target source, sets the status
-    /// and tells the user. Returns whether the write succeeded.
+    /// and tells the user. Returns the written console files on success.
     pub(crate) fn import_datagrip_consoles(
         &mut self,
         consoles: Vec<DataGripConsole>,
         source: SourceId,
         cx: &mut Context<Self>,
-    ) -> bool {
+    ) -> Option<Vec<PathBuf>> {
         match database::datagrip::import_consoles(&self.state_dir, &source, &consoles) {
             Ok(paths) => {
                 let ids: HashSet<&str> =
@@ -3081,7 +3132,7 @@ impl DatabasePanel {
                     });
                 }
                 cx.notify();
-                true
+                Some(paths)
             }
             Err(error) => {
                 let message = format!("The DataGrip consoles are not imported: {error}");
@@ -3092,7 +3143,7 @@ impl DatabasePanel {
                     });
                 }
                 cx.notify();
-                false
+                None
             }
         }
     }
@@ -6696,6 +6747,7 @@ impl DatabasePanel {
                                 new_database_source.clone(),
                                 ManageKind::CreateDatabase,
                                 String::new(),
+                                None,
                                 cx,
                             )
                         });
@@ -6706,6 +6758,7 @@ impl DatabasePanel {
                                 new_schema_source.clone(),
                                 ManageKind::CreateSchema,
                                 String::new(),
+                                None,
                                 cx,
                             )
                         });
@@ -6722,6 +6775,7 @@ impl DatabasePanel {
                                 rename_database_source.clone(),
                                 ManageKind::RenameDatabase,
                                 database,
+                                None,
                                 cx,
                             )
                         });
@@ -6733,6 +6787,7 @@ impl DatabasePanel {
                                 drop_database_source.clone(),
                                 ManageKind::DropDatabase,
                                 database,
+                                None,
                                 cx,
                             )
                         });
@@ -6835,6 +6890,7 @@ impl DatabasePanel {
             entries.push(rename_table_entry(
                 panel.clone(),
                 source.clone(),
+                database.clone(),
                 table.clone(),
             ));
             let drop = panel.clone();
@@ -6856,6 +6912,7 @@ impl DatabasePanel {
             entries.push(rename_table_entry(
                 panel.clone(),
                 source.clone(),
+                database.clone(),
                 table.clone(),
             ));
             let truncate = panel.clone();
@@ -7887,6 +7944,19 @@ impl DatabasePanel {
         .detach();
     }
 
+    /// Opens the console files of an import in tabs of the window.
+    pub(crate) fn open_imported_consoles(
+        &mut self,
+        source: &SourceId,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for path in paths {
+            self.open_console_tab(source.clone(), path.clone(), window, cx);
+        }
+    }
+
     /// Opens a console file that exists already and records it as the console of its source.
     fn open_console_tab(
         &mut self,
@@ -8738,6 +8808,7 @@ impl DatabasePanel {
         source: SourceId,
         kind: ManageKind,
         initial: String,
+        database: Option<String>,
         cx: &mut Context<Self>,
     ) {
         let mut name = TextField::from_text(initial.clone());
@@ -8747,6 +8818,7 @@ impl DatabasePanel {
         self.manage = Some(ManageDialog {
             source,
             kind,
+            database,
             initial,
             name,
             force: false,
@@ -8772,9 +8844,11 @@ impl DatabasePanel {
     /// Runs the statement of the form once the user confirmed it, and reads the schema of
     /// the source again once the statement is done.
     pub(crate) fn confirm_manage(&mut self, cx: &mut Context<Self>) {
-        let Some((source, statement)) = self.manage.as_ref().map(|dialog| {
+        let Some((source, kind, database, statement)) = self.manage.as_ref().map(|dialog| {
             (
                 dialog.source.clone(),
+                dialog.kind.clone(),
+                dialog.database.clone(),
                 dialog.statement(self.dialect_of(&dialog.source)),
             )
         }) else {
@@ -8790,13 +8864,21 @@ impl DatabasePanel {
                 return;
             }
         };
-        let title = self
-            .manage
-            .as_ref()
-            .map_or("The statement", |dialog| dialog.kind.title());
+        let title = kind.title();
+        // A statement about a database is built for the connection of the source: the
+        // statement itself names the database. A schema or a table runs in the database of
+        // the node the form was opened on.
+        let database = if matches!(
+            kind,
+            ManageKind::CreateDatabase | ManageKind::RenameDatabase | ManageKind::DropDatabase
+        ) {
+            None
+        } else {
+            database
+        };
         self.manage = None;
         self.schema_stale.insert(source.clone());
-        self.run_sql(source.clone(), sql, None, cx);
+        self.run_sql_in(source.clone(), database, sql, None, cx);
         self.status = Some(format!(
             "{title} is sent to {}.",
             self.source_title(&source)
@@ -8841,13 +8923,24 @@ impl DatabasePanel {
             database_tree::Action::Fold(database_tree::Fold::Schema { source, schema })
                 if !schema.is_empty() =>
             {
-                self.open_manage(source.clone(), ManageKind::RenameSchema, schema.clone(), cx);
+                self.open_manage(
+                    source.clone(),
+                    ManageKind::RenameSchema,
+                    schema.clone(),
+                    None,
+                    cx,
+                );
             }
-            database_tree::Action::Table { source, table, .. } => {
+            database_tree::Action::Table {
+                source,
+                database,
+                table,
+            } => {
                 self.open_manage(
                     source.clone(),
                     ManageKind::RenameTable(table.clone()),
                     table.name.clone(),
+                    database.clone(),
                     cx,
                 );
             }
@@ -10358,6 +10451,7 @@ impl DatabasePanel {
         let panel = cx.entity();
         let rename = panel.clone();
         let rename_source = source.clone();
+        let rename_database = database.clone();
         let rename_schema = schema.clone();
         let create = panel.clone();
         let create_source = source.clone();
@@ -10375,6 +10469,9 @@ impl DatabasePanel {
         let procedure_source = source.clone();
         let procedure_schema = schema.clone();
         let drop = panel;
+        let drop_source = source.clone();
+        let drop_database = database.clone();
+        let drop_schema = schema.clone();
         let diagram = cx.entity();
         let diagram_source = source.clone();
         let diagram_database = database.clone();
@@ -10460,6 +10557,7 @@ impl DatabasePanel {
                         rename_source.clone(),
                         ManageKind::RenameSchema,
                         rename_schema.clone(),
+                        rename_database.clone(),
                         cx,
                     )
                 });
@@ -10468,7 +10566,13 @@ impl DatabasePanel {
             .keys("shift-f6"),
             MenuEntry::new("Drop Schema…", move |_, cx| {
                 drop.update(cx, |panel, cx| {
-                    panel.open_manage(source.clone(), ManageKind::DropSchema, schema.clone(), cx)
+                    panel.open_manage(
+                        drop_source.clone(),
+                        ManageKind::DropSchema,
+                        drop_schema.clone(),
+                        drop_database.clone(),
+                        cx,
+                    )
                 });
             }),
             MenuEntry::separator(),
@@ -10497,8 +10601,8 @@ impl DatabasePanel {
         });
     }
 
-    /// The menu of a database node: the diagram of all its tables and the compare of its
-    /// schema.
+    /// The menu of a database node: a new schema in it, its rename and its drop, the diagram
+    /// of all its tables and the compare of its schema.
     fn database_node_menu(
         &mut self,
         source: SourceId,
@@ -10506,6 +10610,15 @@ impl DatabasePanel {
         position: Point<Pixels>,
         cx: &mut Context<Self>,
     ) {
+        let create_schema = cx.entity();
+        let create_source = source.clone();
+        let create_database = database.clone();
+        let rename = cx.entity();
+        let rename_source = source.clone();
+        let rename_database = database.clone();
+        let drop = cx.entity();
+        let drop_source = source.clone();
+        let drop_database = database.clone();
         let diagram = cx.entity();
         let diagram_source = source.clone();
         let diagram_database = database.clone();
@@ -10513,6 +10626,41 @@ impl DatabasePanel {
         let compare_source = source;
         let compare_database = database;
         let entries = vec![
+            MenuEntry::new("New Schema…", move |_, cx| {
+                create_schema.update(cx, |panel, cx| {
+                    panel.open_manage(
+                        create_source.clone(),
+                        ManageKind::CreateSchema,
+                        String::new(),
+                        Some(create_database.clone()),
+                        cx,
+                    )
+                });
+            })
+            .icon("general/add"),
+            MenuEntry::new("Rename Database…", move |_, cx| {
+                rename.update(cx, |panel, cx| {
+                    panel.open_manage(
+                        rename_source.clone(),
+                        ManageKind::RenameDatabase,
+                        rename_database.clone(),
+                        None,
+                        cx,
+                    )
+                });
+            }),
+            MenuEntry::new("Drop Database…", move |_, cx| {
+                drop.update(cx, |panel, cx| {
+                    panel.open_manage(
+                        drop_source.clone(),
+                        ManageKind::DropDatabase,
+                        drop_database.clone(),
+                        None,
+                        cx,
+                    )
+                });
+            }),
+            MenuEntry::separator(),
             MenuEntry::new("Show Diagram…", move |window, cx| {
                 diagram.update(cx, |panel, cx| {
                     panel.show_schema_diagram(
@@ -14428,7 +14576,12 @@ fn table_title(table: &Table) -> String {
 
 /// The Rename Table or Rename View row of the menu of a table or a view: Shift+F6 opens the
 /// same form.
-fn rename_table_entry(panel: Entity<DatabasePanel>, source: SourceId, table: Table) -> MenuEntry {
+fn rename_table_entry(
+    panel: Entity<DatabasePanel>,
+    source: SourceId,
+    database: Option<String>,
+    table: Table,
+) -> MenuEntry {
     let label = if table.kind == TableKind::View {
         "Rename View…"
     } else {
@@ -14441,6 +14594,7 @@ fn rename_table_entry(panel: Entity<DatabasePanel>, source: SourceId, table: Tab
                 source.clone(),
                 ManageKind::RenameTable(table.clone()),
                 name.clone(),
+                database.clone(),
                 cx,
             )
         });

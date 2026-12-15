@@ -416,6 +416,24 @@ pub fn next_console_path(state_dir: &Path, source: &SourceId) -> PathBuf {
     }
 }
 
+/// The file a new console of `source` with a given stem takes: `<stem>.sql` while it is
+/// free, otherwise `<stem>-2.sql`, `<stem>-3.sql` and so on.
+pub fn next_named_console_path(state_dir: &Path, source: &SourceId, stem: &str) -> PathBuf {
+    let directory = console_folder(state_dir, source);
+    let first = directory.join(format!("{stem}.sql"));
+    if !first.exists() {
+        return first;
+    }
+    let mut number = 2;
+    loop {
+        let file = directory.join(format!("{stem}-{number}.sql"));
+        if !file.exists() {
+            return file;
+        }
+        number += 1;
+    }
+}
+
 /// Creates the folder of a source and an empty console file under the next free name.
 pub fn new_console(state_dir: &Path, source: &SourceId) -> io::Result<PathBuf> {
     let file = next_console_path(state_dir, source);
@@ -1027,6 +1045,35 @@ mod tests {
         assert_eq!(
             next_console_path(directory.path(), &source).file_name(),
             Some("console-4.sql".as_ref())
+        );
+    }
+
+    #[test]
+    fn a_named_console_takes_a_free_number_in_its_folder() {
+        let directory = test_support::TempDir::new("database-console-named");
+        let source = SourceId::new("owners");
+        let first = next_named_console_path(directory.path(), &source, "datagrip-console");
+        assert_eq!(
+            first.file_name().and_then(|name| name.to_str()),
+            Some("datagrip-console.sql")
+        );
+        fs::create_dir_all(first.parent().unwrap()).unwrap();
+        fs::write(&first, "").unwrap();
+        let second = next_named_console_path(directory.path(), &source, "datagrip-console");
+        assert_eq!(
+            second.file_name().and_then(|name| name.to_str()),
+            Some("datagrip-console-2.sql")
+        );
+        fs::write(&second, "").unwrap();
+        let third = next_named_console_path(directory.path(), &source, "datagrip-console");
+        assert_eq!(
+            third.file_name().and_then(|name| name.to_str()),
+            Some("datagrip-console-3.sql")
+        );
+        let other = next_named_console_path(directory.path(), &source, "datagrip-console-1");
+        assert_eq!(
+            other.file_name().and_then(|name| name.to_str()),
+            Some("datagrip-console-1.sql")
         );
     }
 

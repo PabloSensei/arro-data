@@ -2857,6 +2857,9 @@ mod database_modals;
 #[cfg(all(test, windows))]
 mod window_tests_data_modals;
 
+#[cfg(all(test, windows))]
+mod window_tests_data_database_menu;
+
 // The window waits for the command of the Database tree that opens it, which is a later
 // change to `database_panel`; until then nothing in the crate names it.
 #[allow(dead_code)]

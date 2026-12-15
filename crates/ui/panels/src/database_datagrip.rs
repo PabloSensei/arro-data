@@ -5,6 +5,8 @@
 //! The window writes nothing itself: it hands the chosen consoles to the panel, which
 //! imports them and sets the status of the window.
 
+use std::collections::HashSet;
+
 use database::Source;
 use database::datagrip::DataGripConsole;
 use ui_kit::metrics::*;
@@ -33,6 +35,7 @@ pub struct DataGripImportModal {
     return_focus: Option<FocusHandle>,
     consoles: Vec<DataGripConsole>,
     selected: Vec<bool>,
+    imported: Vec<bool>,
     sources: Vec<Source>,
     /// The index of the target source in `sources`.
     target: usize,
@@ -47,23 +50,38 @@ impl DataGripImportModal {
     pub(crate) fn show(
         panel: Entity<DatabasePanel>,
         consoles: Vec<DataGripConsole>,
+        pending_ids: HashSet<String>,
+        imported_ids: HashSet<String>,
         workspace: &mut Workspace,
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) {
+        let active_path = workspace.active_path();
         let (sources, preferred) = {
             let panel = panel.read(cx);
-            (panel.sources(), panel.selected_source_id())
+            (
+                panel.sources(),
+                panel.preferred_import_source(active_path.as_deref()),
+            )
         };
         let target = consoles
             .iter()
             .find_map(|console| {
-                let name = console.source_name.as_deref()?;
-                sources.iter().position(|source| source.name == name)
+                let name = console.source_name.as_deref()?.trim().to_lowercase();
+                sources
+                    .iter()
+                    .position(|source| source.name.trim().to_lowercase() == name)
             })
             .or_else(|| preferred.and_then(|id| sources.iter().position(|source| source.id == id)))
             .unwrap_or(0);
-        let selected = vec![true; consoles.len()];
+        let selected = consoles
+            .iter()
+            .map(|console| pending_ids.contains(&console.id))
+            .collect();
+        let imported = consoles
+            .iter()
+            .map(|console| imported_ids.contains(&console.id))
+            .collect();
         let weak = cx.weak_entity();
         let return_focus = window.focused(cx);
         let view = cx.new(|cx| Self {
@@ -73,6 +91,7 @@ impl DataGripImportModal {
             return_focus,
             consoles,
             selected,
+            imported,
             sources,
             target,
             source_open: false,
@@ -145,11 +164,15 @@ impl DataGripImportModal {
             .filter(|(_, on)| **on)
             .map(|(console, _)| console.clone())
             .collect();
-        let imported = self.panel.update(cx, |panel, cx| {
-            panel.import_datagrip_consoles(chosen, source, cx)
+        let panel = self.panel.clone();
+        let outcome = panel.update(cx, |panel, cx| {
+            panel.import_datagrip_consoles(chosen, source.clone(), cx)
         });
-        if imported {
+        if let Some(paths) = outcome {
             self.close(window, cx);
+            panel.update(cx, |panel, cx| {
+                panel.open_imported_consoles(&source, &paths, window, cx);
+            });
         } else {
             self.error = Some("The consoles were not imported.".to_owned());
             cx.notify();
@@ -244,11 +267,13 @@ impl DataGripImportModal {
                 .unwrap_or_else(|| "DataGrip".to_owned());
             let preview = first_line(&console.sql);
             let lines = console.sql.lines().count().max(1);
+            let imported = self.imported.get(index).copied().unwrap_or(false);
             let detail = format!(
-                "{} {} · {} B",
+                "{} {} · {} B{}",
                 lines,
                 if lines == 1 { "line" } else { "lines" },
-                console.sql.len()
+                console.sql.len(),
+                if imported { " · imported" } else { "" }
             );
             let row = div()
                 .id(("datagrip-row", index))
@@ -488,6 +513,11 @@ impl DataGripImportModal {
     /// Whether each console is checked, for the window tests.
     pub(crate) fn selected_for_test(&self) -> Vec<bool> {
         self.selected.clone()
+    }
+
+    /// Whether each console was imported before, for the window tests.
+    pub(crate) fn imported_for_test(&self) -> Vec<bool> {
+        self.imported.clone()
     }
 
     /// The source the window would import into, for the window tests.
