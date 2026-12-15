@@ -204,6 +204,9 @@ enum Item {
     Tool(&'static str),
     /// A tool window of the Recent Files column, by its place in [`Palette::menu_tools`].
     MenuTool(usize),
+    /// A database, schema, table, view or column of the Database tool, as Search Everywhere
+    /// finds it.
+    DatabaseObject(database::ObjectEntry),
 }
 
 /// A row on screen: a group header when `item` is empty.
@@ -382,6 +385,47 @@ fn kind_icon(kind: SymbolKind) -> &'static str {
         SymbolKind::Field => "nodes/field",
         SymbolKind::Constant => "nodes/constant",
     }
+}
+
+/// The icon of a database object, as the tree of the Database tool draws it.
+fn object_icon(kind: database::ObjectKind) -> &'static str {
+    match kind {
+        database::ObjectKind::Table => "databases/table",
+        database::ObjectKind::View => "databases/view",
+        database::ObjectKind::Column => "databases/column",
+        database::ObjectKind::Database | database::ObjectKind::Schema => "databases/schema",
+    }
+}
+
+/// The grey part of a database object row: its kind, its source and its place, with the
+/// detail the object search gives it.
+fn object_detail(entry: &database::ObjectEntry) -> String {
+    let kind = match entry.kind {
+        database::ObjectKind::Table => "Table",
+        database::ObjectKind::View => "View",
+        database::ObjectKind::Column => "Column",
+        database::ObjectKind::Database => "Database",
+        database::ObjectKind::Schema => "Schema",
+    };
+    let mut parts = vec![kind.to_owned(), entry.source_name.clone()];
+    if matches!(
+        entry.kind,
+        database::ObjectKind::Table | database::ObjectKind::View | database::ObjectKind::Column
+    ) && !entry.schema.is_empty()
+    {
+        parts.push(entry.schema.clone());
+    }
+    if entry.kind == database::ObjectKind::Column && !entry.table.is_empty() {
+        parts.push(format!("{}.{}", entry.table, entry.name));
+    }
+    if matches!(
+        entry.kind,
+        database::ObjectKind::Table | database::ObjectKind::View | database::ObjectKind::Column
+    ) && !entry.detail.is_empty()
+    {
+        parts.push(entry.detail.clone());
+    }
+    parts.join(" · ")
 }
 
 /// Rows in alphabetical order, without regard to case. The name as written and the id
@@ -1392,6 +1436,28 @@ impl Palette {
             .collect()
     }
 
+    /// The database objects of the Database tool that match the query of Search Everywhere,
+    /// grouped under "Database" in All. A window without the tool has no such rows.
+    fn database_rows(&self, query: &str, limit: usize, cx: &App) -> Vec<RowData> {
+        let Some(active) = cx.try_global::<crate::database_panel::ActiveDatabase>() else {
+            return Vec::new();
+        };
+        let entries = active.0.read_with(cx, |panel, _| panel.object_entries());
+        database::search_database_objects(&entries, query, None, limit)
+            .into_iter()
+            .map(|found| RowData {
+                title: found.entry.name.clone(),
+                detail: object_detail(&found.entry),
+                icon: object_icon(found.entry.kind),
+                shortcut: None,
+                indent: 0,
+                toggle: None,
+                matched: found.positions,
+                item: Some(Item::DatabaseObject(found.entry)),
+            })
+            .collect()
+    }
+
     fn symbol_rows(&self, scope_at: usize, limit: usize, classes: bool, cx: &App) -> Vec<RowData> {
         let root = self.project.root.as_path();
         let mut rows = merge_rows(self.batches_of(scope_at), limit);
@@ -1818,6 +1884,11 @@ impl Palette {
         matcher.set_pattern(&pattern);
         let mut indices = Vec::new();
         for row in &mut self.rows {
+            // A database object keeps the positions its own search found, which cover a
+            // qualified name of the schema or the table as well.
+            if matches!(row.item, Some(Item::DatabaseObject(_))) {
+                continue;
+            }
             row.matched.clear();
             if row.item.is_some() && matcher.indices(&row.title, &mut indices).is_some() {
                 row.matched = indices.iter().map(|&at| at as usize).collect();
@@ -1908,6 +1979,14 @@ impl Palette {
                             });
                         }
                         group("Files", files, &mut rows);
+                    }
+                    if all && searching {
+                        let pattern = GotoQuery::parse(&self.query.text);
+                        group(
+                            "Database",
+                            self.database_rows(&pattern.pattern, limit, cx),
+                            &mut rows,
+                        );
                     }
                     if matches!(tab, Tab::All | Tab::Symbols) && searching {
                         let at = usize::from(all);
@@ -2536,6 +2615,10 @@ impl Palette {
         let project_panel = cx
             .try_global::<ActiveProjectPanel>()
             .map(|panel| panel.0.clone());
+        let database_object = match &item {
+            Item::DatabaseObject(entry) => Some(entry.clone()),
+            _ => None,
+        };
         // A row of the menu runs its action after the popup is gone: the action reaches the
         // workspace, which the update below holds.
         let menu_run = match &item {
@@ -2618,9 +2701,20 @@ impl Palette {
                             debug || matches!(self.mode, Mode::ChooseRun { debug: true });
                         crate::marks::launch_context(context, workspace, window, cx, debug_here);
                     }
+                    // Opened after the workspace update, so that the Database tool opens its
+                    // tab without updating the workspace from inside its own update.
+                    Item::DatabaseObject(_) => {}
                 }
             })
             .ok();
+        if let Some(entry) = database_object
+            && let Some(active) = cx.try_global::<crate::database_panel::ActiveDatabase>()
+        {
+            let panel = active.0.clone();
+            panel.update(cx, |panel, cx| {
+                panel.open_search_object(&entry, window, cx);
+            });
+        }
         if let Some(run) = menu_run {
             run(window, cx);
         }

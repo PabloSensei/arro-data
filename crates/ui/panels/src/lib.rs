@@ -36,7 +36,9 @@ mod create_test;
 mod data_window;
 mod database_backup;
 mod database_console;
+mod database_consoles;
 pub mod database_data;
+mod database_datagrip;
 mod database_modify;
 pub mod database_panel;
 mod debug;
@@ -3007,3 +3009,15 @@ mod window_tests_data_bookmarks;
 
 #[cfg(all(test, windows))]
 mod window_tests_data_batch12;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_tree_search;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_search_everywhere;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_datagrip;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_consoles_panel;

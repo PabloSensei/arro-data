@@ -42,7 +42,7 @@
 </p>
 
 > [!NOTE]
-> **Arro Data `0.3.0`** brings schema object wizards (`New Table…`, `New View…`, `New Sequence…`, `New Function…`/`New Procedure…`, `New Trigger…`, `New Index…`, `Rename Index…`/`Drop Index…`), foreign-key navigation (`Go to Referenced Row`, `Find Referencing Rows`, `Generate JOIN Query`) and `Go to Object` at the caret, `Go to Row…`, resizable and auto-fit columns, hideable result columns, multi-column sorting, HTML export/copy, console Local History, `Explain Analyze`, result charts, `Query History` entry management, source context actions with `F5`, and the `Keyboard Shortcuts` window. Bug reports and feedback are welcome.
+> **Arro Data `0.4.0`** brings smart database search: fuzzy, token and camelCase matching (`test_table` finds `TEST_DATA_BASE_TABLE`), type-to-search in the Database tree that opens the best match on `Enter`, and a **Database** group in **Search Everywhere** on `Double Shift` beside files, symbols, actions, and settings. It also imports the SQL consoles of DataGrip on startup or from the source menu (a notice with `Import…`, a console picker, the target source, and no repeated imports), and adds the **SQL Consoles** tool window on the left stripe with every open console and the active one highlighted. Bug reports and feedback are welcome.
 
 ## Why Arro Data
 
@@ -56,8 +56,11 @@
 
 - **Database Explorer & Safety**
   - Browse multiple connections and all accessible databases on a server with automatic background list refresh, or jump directly to any table, view, or column across all sources with **Go to Object** fuzzy search.
+  - Type over the focused tree to filter it with smart matching (fuzzy, token, and camelCase aware, so `test_table` finds `TEST_DATA_BASE_TABLE`); the best match is listed first and highlighted, `Enter` opens it, and `Escape` lists the whole tree again.
+  - **Search Everywhere** on `Double Shift` groups tables, views, columns, schemas, and databases under **Database** in the **All** tab, next to files, classes, symbols, actions, and settings.
   - Expand schemas, tables, views, columns, primary keys, foreign keys, and indexes without locking up on large schemas; rename or drop indexes from the tree.
   - Source context menu actions **Connect**, **Disconnect**, **Refresh Schema**, **Copy Name**, and **Copy URL**, `F5` to refresh the schema, and a **Keyboard Shortcuts** window listing the keys of the Database tool, SQL console, and data grid.
+  - **Import DataGrip Consoles…** from the source context menu or from the startup notice (`Import…`): pick the found DataGrip consoles, choose the target source, and consoles already imported are not offered again.
   - Mark production sources with **Environment Color Tags** (`Red`, `Amber`, `Green`, `Blue`, `Purple`) and **Read-only Mode** — mutating statements (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `TRUNCATE`, `ALTER`) require explicit confirmation before running.
   - Portable **Export / Import Data Sources** JSON bundles (strictly excluding passwords) and secure credential storage via system keyring (plus `0600` local fallback vault on Linux environments without `secret-service`).
 
@@ -66,6 +69,7 @@
   - **Go to Object** on the identifier under the caret of a console or `.sql` file (opens table data or quick documentation of a column), and **Generate JOIN Query** built from the incoming and outgoing foreign keys of a table.
   - DataGrip-style **`Ctrl+Enter` Statement Chooser**: when a console has nested subqueries/CTEs or multiple statements, pick whether to execute the inner subquery, the statement at caret, or all statements in the script.
   - Open, rename, duplicate, and switch between multiple consoles per source (`console`, `console 2`, …), **Local History…** snapshots of console text on every run with restore, plus a persistent **Saved Queries & Bookmarks** library with folders and instant search.
+  - The **SQL Consoles** tool window on the left stripe lists every open console of the window across sources, highlights the active one, and switches to a console on a click.
   - Explicit **Connection → Database → Schema** selectors right on consoles and project `.sql` files, routing queries, transactions (`Auto-commit` / manual `Commit` & `Rollback`), and data tabs to the chosen server database.
 
 - **Bottom Results Dock, Analytics & Result Diff**
@@ -97,6 +101,7 @@
 | `Alt+Shift+E` | Explain Plan |
 | `Ctrl+F2` | Stop running statement or script |
 | `Ctrl+Shift+F10` | Open console for the selected source |
+| `Double Shift` | Search Everywhere: files, symbols, database objects, actions, and settings |
 | `F5` | Refresh schema in Database Explorer / refresh data in Data Editor |
 | `Ctrl+R` | Refresh data in Data Editor |
 | `Ctrl+G` | Go to Row… in Data Editor |

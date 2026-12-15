@@ -105,7 +105,7 @@ impl PasswordStore for NoPasswords {
 
 /// A window built the way `run_data` builds it, without a project: the workspace folder
 /// and the state folder are the scratch folders of the test.
-fn open_data_window(
+pub(crate) fn open_data_window(
     cx: &mut TestAppContext,
     state: PathBuf,
     root: PathBuf,
@@ -114,7 +114,7 @@ fn open_data_window(
 }
 
 /// [`open_data_window`] with the runtime the window asks for at the start.
-fn open_data_window_with(
+pub(crate) fn open_data_window_with(
     cx: &mut TestAppContext,
     state: PathBuf,
     root: PathBuf,
@@ -184,7 +184,7 @@ fn open_data_window_with(
     window
 }
 
-fn panel(cx: &TestAppContext) -> ui_kit::gpui::Entity<DatabasePanel> {
+pub(crate) fn panel(cx: &TestAppContext) -> ui_kit::gpui::Entity<DatabasePanel> {
     cx.update(|cx| cx.global::<ActiveDatabase>().0.clone())
 }
 

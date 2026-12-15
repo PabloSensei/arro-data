@@ -58,16 +58,6 @@ pub struct ObjectMatch {
     pub positions: Vec<usize>,
 }
 
-/// The tier of an exact name: the query is the whole name.
-const EXACT_TIER: u32 = 5_000;
-/// The tier of a name that begins with the query.
-const PREFIX_TIER: u32 = 4_000;
-/// The tier of a name where a word begins with the query, as `sessions` in `user_sessions`.
-const WORD_TIER: u32 = 3_000;
-/// The tier of a name that holds the query anywhere.
-const SUBSTRING_TIER: u32 = 2_000;
-/// The tier of a name that holds the letters of the query with others between them.
-const SUBSEQUENCE_TIER: u32 = 1_000;
 /// The bonus of a `table.column` and `schema.table` match over the name alone, so a query
 /// that names both parts reaches the object it meant.
 const QUALIFIED_BONUS: u32 = 200;
@@ -185,7 +175,6 @@ pub fn search_database_objects(
         rows.truncate(limit);
         return rows;
     }
-    let wanted: Vec<char> = lower_chars(query);
     // A qualified match only helps a query that names both parts: a plain word never ranks
     // the columns of a table above the table itself.
     let qualified = query.contains('.');
@@ -196,15 +185,21 @@ pub fn search_database_objects(
             if offset > 0 && !qualified {
                 continue;
             }
-            let Some(found) = match_name(&text, &wanted) else {
+            let Some(found) = crate::smart_match::smart_match(&text, query) else {
                 continue;
             };
-            let mut score = found.score();
+            let mut score = found.score;
             if offset > 0 {
                 score = score.saturating_add(QUALIFIED_BONUS);
             }
+            let positions = found
+                .positions
+                .into_iter()
+                .filter(|at| *at >= offset)
+                .map(|at| at - offset)
+                .collect();
             if best.as_ref().is_none_or(|(known, _)| score > *known) {
-                best = Some((score, found.within(offset)));
+                best = Some((score, positions));
             }
         }
         if let Some((score, positions)) = best {
@@ -293,117 +288,6 @@ fn candidates(entry: &ObjectEntry) -> Vec<(String, usize)> {
 /// The number of the characters of a text, which is what the positions count.
 fn char_len(text: &str) -> usize {
     text.chars().count()
-}
-
-/// One match of a query in a text.
-struct Found {
-    tier: u32,
-    positions: Vec<usize>,
-    start: usize,
-    span: usize,
-    len: usize,
-}
-
-impl Found {
-    /// The score of the match: its tier, less the room the letters take and the place they
-    /// start at, so that a tight match on a short name comes first.
-    fn score(&self) -> u32 {
-        let tight = 80u32.saturating_sub(self.span.min(80) as u32);
-        let short = 40u32.saturating_sub(self.len.min(40) as u32);
-        self.tier + tight + short - self.start.min(40) as u32
-    }
-
-    /// The positions of the match that fall inside a name that starts at `offset` of the
-    /// matched text, counted from the name.
-    fn within(&self, offset: usize) -> Vec<usize> {
-        self.positions
-            .iter()
-            .filter(|at| **at >= offset)
-            .map(|at| at - offset)
-            .collect()
-    }
-}
-
-/// The best place the query matches `text` in, or `None` when it does not match at all.
-fn match_name(text: &str, wanted: &[char]) -> Option<Found> {
-    if wanted.is_empty() {
-        return None;
-    }
-    let chars = lower_chars(text);
-    let len = chars.len();
-    let mut at = find_from(&chars, wanted, 0);
-    let mut best: Option<Found> = None;
-    while let Some(start) = at {
-        let tier = if start == 0 && wanted.len() == len {
-            EXACT_TIER
-        } else if start == 0 {
-            PREFIX_TIER
-        } else if starts_word(&chars, start) {
-            WORD_TIER
-        } else {
-            SUBSTRING_TIER
-        };
-        let found = Found {
-            tier,
-            positions: (start..start + wanted.len()).collect(),
-            start,
-            span: wanted.len(),
-            len,
-        };
-        if best
-            .as_ref()
-            .is_none_or(|known| found.score() > known.score())
-        {
-            best = Some(found);
-        }
-        at = find_from(&chars, wanted, start + 1);
-    }
-    best.or_else(|| subsequence(&chars, wanted))
-}
-
-/// The letters of the query in the text in order, with the other letters between them.
-fn subsequence(chars: &[char], wanted: &[char]) -> Option<Found> {
-    let mut positions = Vec::with_capacity(wanted.len());
-    let mut at = 0;
-    for letter in wanted {
-        let found = chars[at..].iter().position(|known| known == letter)?;
-        positions.push(at + found);
-        at += found + 1;
-    }
-    let (first, last) = (positions[0], positions[positions.len() - 1]);
-    Some(Found {
-        tier: SUBSEQUENCE_TIER,
-        positions,
-        start: first,
-        span: last - first + 1,
-        len: chars.len(),
-    })
-}
-
-/// Whether the query stands at the start of a word of the text: the start of the text or the
-/// letter after a separator.
-fn starts_word(chars: &[char], start: usize) -> bool {
-    match start.checked_sub(1).map(|before| chars[before]) {
-        None => true,
-        Some(before) => matches!(before, '_' | '.' | '-' | ' ' | '/'),
-    }
-}
-
-/// The first place `wanted` stands in `chars` at or after `from`.
-fn find_from(chars: &[char], wanted: &[char], from: usize) -> Option<usize> {
-    if wanted.is_empty() || wanted.len() > chars.len() {
-        return None;
-    }
-    let last = chars.len() - wanted.len();
-    (from..=last).find(|&start| &chars[start..start + wanted.len()] == wanted)
-}
-
-/// The characters of a text in lower case, one for one, so a position of a match counts the
-/// characters of the original text.
-fn lower_chars(text: &str) -> Vec<char> {
-    text.chars()
-        .map(|character| character.to_lowercase().next().unwrap_or(character))
-        .collect()
 }
 
 /// The name in lower case, for the alphabetical order of the rows that match equally well.
@@ -600,6 +484,38 @@ mod tests {
         let rows = search_database_objects(&entries(), "public.users", None, 10);
         assert_eq!(rows[0].entry.name, "users");
         assert_eq!(rows[0].entry.kind, ObjectKind::Table);
+    }
+
+    #[test]
+    fn test_table_finds_the_underscored_table_before_columns_and_other_tables() {
+        let other = table(
+            "test_audit",
+            "public",
+            TableKind::Table,
+            vec![column("test_ref", "INTEGER", false)],
+        );
+        let target = table(
+            "TEST_DATA_BASE_TABLE",
+            "public",
+            TableKind::Table,
+            vec![
+                column("id", "INTEGER", true),
+                column("table_name", "VARCHAR(80)", false),
+            ],
+        );
+        let entries = collect_object_entries(
+            &SourceId::new("warehouse"),
+            "Warehouse",
+            None,
+            &[other, target],
+        );
+        let rows = search_database_objects(&entries, "test_table", None, 10);
+        assert_eq!(
+            rows[0].entry.name, "TEST_DATA_BASE_TABLE",
+            "the underscored table comes first: {rows:?}"
+        );
+        assert_eq!(rows[0].entry.kind, ObjectKind::Table);
+        assert_eq!(rows[0].positions, vec![0, 1, 2, 3, 15, 16, 17, 18, 19]);
     }
 
     #[test]

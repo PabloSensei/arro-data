@@ -3,6 +3,7 @@
 //! columns, keys and indexes hang below them. The rows are built here from plain values, so
 //! the window draws the same rows that the tests read.
 
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 use database::{DriverKind, Source, SourceId, Table, TableKind};
@@ -167,8 +168,9 @@ pub(crate) struct Input<'a> {
     pub expanded: &'a HashSet<(SourceId, String, String)>,
     /// Whether the system schemas are listed.
     pub show_system: bool,
-    /// The text of the filter: only the tables whose names contain it are listed, with the
-    /// schemas and the groups that hold them. Empty when the tree is not filtered.
+    /// The text of the filter: only the tables whose names match it are listed, with the
+    /// schemas and the groups that hold them. A query with a dot matches a qualified
+    /// `schema.table` as well. Empty when the tree is not filtered.
     pub filter: &'a str,
 }
 
@@ -421,7 +423,7 @@ fn push_schemas(
         .filter(|schema| {
             filter.is_empty()
                 || tables.iter().any(|table| {
-                    table.schema == **schema && table.name.to_lowercase().contains(filter)
+                    table.schema == **schema && table_match_score(table, filter).is_some()
                 })
         })
         .collect();
@@ -467,15 +469,29 @@ fn push_schema(
         return;
     }
     for (group, views) in [("tables", false), ("views", true)] {
-        let mut members: Vec<&Table> = tables
+        let mut members: Vec<(u32, &Table)> = tables
             .iter()
             .filter(|table| table.schema == schema && (table.kind == TableKind::View) == views)
-            .filter(|table| table.name.to_lowercase().contains(filter))
+            .filter_map(|table| {
+                let score = if filter.is_empty() {
+                    Some(0)
+                } else {
+                    table_match_score(table, filter)
+                }?;
+                Some((score, table))
+            })
             .collect();
         if members.is_empty() {
             continue;
         }
-        members.sort_by_cached_key(|table| (table.name.to_ascii_lowercase(), table.name.clone()));
+        // A filter puts the best match first; an empty filter keeps the alphabetical order.
+        members.sort_by_cached_key(|(score, table)| {
+            (
+                Reverse(*score),
+                table.name.to_ascii_lowercase(),
+                table.name.clone(),
+            )
+        });
         let fold = Fold::Group {
             source: source.id.clone(),
             schema: schema.to_owned(),
@@ -497,7 +513,7 @@ fn push_schema(
         if !open {
             continue;
         }
-        for table in members {
+        for (_, table) in members {
             push_table(rows, input, &source.id, database, table, depth + 2);
         }
     }
@@ -641,6 +657,21 @@ fn push_table(
     }
 }
 
+/// The score of a table for the filter: its name, and a qualified `schema.table` when the
+/// filter names both parts. The best of the two matches keeps the table.
+fn table_match_score(table: &Table, filter: &str) -> Option<u32> {
+    let mut best = database::smart_match(&table.name, filter).map(|found| found.score);
+    if filter.contains('.') {
+        let schema = table.schema.trim();
+        if !schema.is_empty()
+            && let Some(found) = database::smart_match(&format!("{schema}.{}", table.name), filter)
+        {
+            best = Some(best.map_or(found.score, |known| known.max(found.score)));
+        }
+    }
+    best
+}
+
 /// Whether a part of a table is open: `columns`, `keys` or `indexes`.
 fn part_open(input: &Input, source: &SourceId, table: &Table, part: &'static str) -> bool {
     let fold = Fold::Part {
@@ -680,4 +711,117 @@ fn push_part(
         open,
         action: Action::Fold(fold),
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn table(schema: &str, name: &str) -> Table {
+        Table {
+            schema: schema.into(),
+            name: name.into(),
+            ..Table::default()
+        }
+    }
+
+    fn rows_for(tables: Vec<Table>, filter: &str) -> Vec<Entry> {
+        let source = Source {
+            id: SourceId::new("s"),
+            name: "Source".into(),
+            kind: DriverKind::H2,
+            url: "mem:test".into(),
+            user: "sa".into(),
+            module: None,
+            driver_jar: None,
+        };
+        let sources = vec![source];
+        let id = SourceId::new("s");
+        let mut table_map = HashMap::new();
+        table_map.insert(id.clone(), tables);
+        let empty_databases = HashMap::new();
+        let empty_database_tables = HashMap::new();
+        let empty_loading = HashSet::new();
+        let empty_database_errors = HashMap::new();
+        let empty_source_loading = HashSet::new();
+        let empty_folded = HashSet::new();
+        let mut unfolded = HashSet::new();
+        unfolded.insert(Fold::Source(id));
+        let empty_expanded = HashSet::new();
+        let input = Input {
+            sources: &sources,
+            tables: &table_map,
+            databases: &empty_databases,
+            database_tables: &empty_database_tables,
+            database_loading: &empty_loading,
+            database_errors: &empty_database_errors,
+            loading: &empty_source_loading,
+            folded: &empty_folded,
+            unfolded: &unfolded,
+            expanded: &empty_expanded,
+            show_system: false,
+            filter,
+        };
+        entries(&input)
+    }
+
+    fn table_names(rows: &[Entry]) -> Vec<&str> {
+        rows.iter()
+            .filter(|row| row.kind == Kind::Table)
+            .map(|row| row.label.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn the_filter_finds_test_table_in_test_data_base_table() {
+        let rows = rows_for(
+            vec![
+                table("PUBLIC", "ORDERS"),
+                table("PUBLIC", "TEST_DATA_BASE_TABLE"),
+            ],
+            "test_table",
+        );
+        assert_eq!(table_names(&rows), vec!["TEST_DATA_BASE_TABLE"]);
+        assert!(rows.iter().any(|row| row.id == "database-schema-PUBLIC"));
+    }
+
+    #[test]
+    fn the_best_match_comes_first_when_the_filter_is_not_empty() {
+        let rows = rows_for(
+            vec![table("PUBLIC", "AA_ORDERS"), table("PUBLIC", "ORDERS")],
+            "orders",
+        );
+        assert_eq!(table_names(&rows), vec!["ORDERS", "AA_ORDERS"]);
+
+        let unfiltered = rows_for(
+            vec![table("PUBLIC", "ORDERS"), table("PUBLIC", "AA_ORDERS")],
+            "",
+        );
+        assert_eq!(table_names(&unfiltered), vec!["AA_ORDERS", "ORDERS"]);
+    }
+
+    #[test]
+    fn a_filter_with_a_dot_matches_the_qualified_table() {
+        let rows = rows_for(
+            vec![table("PUBLIC", "ORDERS"), table("OTHER", "ORDERS")],
+            "public.ord",
+        );
+        assert_eq!(table_names(&rows), vec!["ORDERS"]);
+        assert!(rows.iter().any(|row| row.id == "database-schema-PUBLIC"));
+        assert!(!rows.iter().any(|row| row.id == "database-schema-OTHER"));
+    }
+
+    #[test]
+    fn a_schema_shows_only_the_tables_that_match() {
+        let rows = rows_for(
+            vec![table("PUBLIC", "ORDERS"), table("PUBLIC", "VETS")],
+            "vets",
+        );
+        assert_eq!(table_names(&rows), vec!["VETS"]);
+        let group = rows
+            .iter()
+            .find(|row| row.id == "database-group-PUBLIC-tables")
+            .expect("the group of tables");
+        assert_eq!(group.hint.as_deref(), Some("1"));
+    }
 }

@@ -13,6 +13,7 @@ mod complete;
 mod console;
 mod console_history;
 mod data;
+pub mod datagrip;
 mod ddl;
 mod diagram;
 mod explain;
@@ -160,6 +161,9 @@ pub use object_search::{
     ObjectEntry, ObjectKind, ObjectMatch, collect_object_entries, search_database_objects,
 };
 
+mod smart_match;
+pub use smart_match::{SmartMatch, smart_match};
+
 mod statement_scope;
 pub use statement_scope::{
     ExecutionScope, ExecutionScopeKind, byte_offset_at, execution_candidates,
@@ -167,3 +171,6 @@ pub use statement_scope::{
 
 mod bookmarks;
 pub use bookmarks::{BookmarkStore, SavedQuery};
+pub use datagrip::{
+    DataGripConsole, default_roots, discover_consoles, import_consoles, pending_consoles,
+};

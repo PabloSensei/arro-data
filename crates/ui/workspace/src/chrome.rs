@@ -25,10 +25,10 @@ use crate::window::{
     AI_CLIENTS, AI_TOOL, AboutApp, AddToVcs, BOOKMARKS_TOOL, BUILD_TOOL, BalloonAction,
     BringAllToFront, BuildModule, BuildProject, COMMIT_TOOL, CheckForUpdatesApp,
     ChooseDebugConfiguration, ChooseRunConfiguration, CloseTab, Compile, CopyElement,
-    DATABASE_TOOL, DEBUG_TOOL, Debug, Dismiss, DockSide, EditBreakpoint, Evaluate,
-    FILE_NEW_COMMANDS, FocusNextGroup, FocusPreviousGroup, ForceRunToCursor, ForceStepInto,
-    ForceStepOver, FullyExpandTreeNode, GenerateSources, GotoRelated, HTTP_TOOL, HideApp,
-    HideCoverage, HideOtherApps, HideToolWindow, LOG_TOOL, MenuRow, MinimizeWindow,
+    DATABASE_CONSOLES_TOOL, DATABASE_TOOL, DEBUG_TOOL, Debug, Dismiss, DockSide, EditBreakpoint,
+    Evaluate, FILE_NEW_COMMANDS, FocusNextGroup, FocusPreviousGroup, ForceRunToCursor,
+    ForceStepInto, ForceStepOver, FullyExpandTreeNode, GenerateSources, GotoRelated, HTTP_TOOL,
+    HideApp, HideCoverage, HideOtherApps, HideToolWindow, LOG_TOOL, MenuRow, MinimizeWindow,
     MoveToOtherGroup, NewElementSamePlace, NextProblem, NextProjectWindow, NextTab, OpenFolder,
     Overlay, PROBLEMS_TOOL, PROJECT_TOOL, PinTab, PreviousProblem, PreviousProjectWindow,
     ProjectStructure, PushChanges, QuickEvaluate, QuitApp, RUN_TOOL, RebuildProject, ReopenTab,
@@ -785,8 +785,8 @@ impl Workspace {
                 this.toggle_tool(id, window, cx)
             })
         };
-        // A product without a project has only the Database tool and its results in the
-        // stripe: the other buttons would open panels the product does not install.
+        // A product without a project has only the Database tools in the stripe: the
+        // other buttons would open panels the product does not install.
         if !self.project_chrome {
             return div()
                 .flex()
@@ -812,6 +812,17 @@ impl Workspace {
                                 theme,
                             )
                             .on_click(toggle(DATABASE_TOOL)),
+                        )
+                        .child(
+                            button(
+                                "s-database-consoles",
+                                "general/logs",
+                                "SQL Consoles",
+                                None,
+                                self.tool_open(DATABASE_CONSOLES_TOOL),
+                                theme,
+                            )
+                            .on_click(toggle(DATABASE_CONSOLES_TOOL)),
                         )
                         .child(
                             button(

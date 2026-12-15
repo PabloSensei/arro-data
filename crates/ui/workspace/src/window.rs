@@ -511,6 +511,9 @@ pub const COVERAGE_TOOL: &str = "coverage";
 pub const PROFILER_TOOL: &str = "profiler";
 pub const HTTP_TOOL: &str = "http-response";
 pub const DATABASE_TOOL: &str = "database";
+/// The open SQL consoles of the window, in a tool window of their own beside the tree of
+/// the sources.
+pub const DATABASE_CONSOLES_TOOL: &str = "database-consoles";
 /// The results of the console of the Database window, in a dock of their own so that the
 /// tree of the sources keeps the left dock.
 pub const DATABASE_RESULTS_TOOL: &str = "database-results";

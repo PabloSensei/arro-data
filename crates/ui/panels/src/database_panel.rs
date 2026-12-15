@@ -15,12 +15,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ::base::Cancel;
 use database::{
-    Column, Command, Dialect, DownloadProgress, Driver, DriverKind, Event, ExecutionScope,
-    ExplainNode, ExplainPlan, ExportFormat, Exporter, HistoryEntry, HistoryStore, Index, Launch,
-    MAX_RESULT_BYTES, MAX_RESULT_ROWS, ObjectEntry, ObjectKind, Param, PasswordStore,
-    QuickDocTarget, ResultSet, Secret, Session, Source, SourceColor, SourceId, SourceSafety,
-    SourceSafetyStore, SourceStore, Suggestion, Support, Table, TableKind, TableRef, Value,
-    asked_parameters, bind_parameters,
+    Column, Command, DataGripConsole, Dialect, DownloadProgress, Driver, DriverKind, Event,
+    ExecutionScope, ExplainNode, ExplainPlan, ExportFormat, Exporter, HistoryEntry, HistoryStore,
+    Index, Launch, MAX_RESULT_BYTES, MAX_RESULT_ROWS, ObjectEntry, ObjectKind, Param,
+    PasswordStore, QuickDocTarget, ResultSet, Secret, Session, Source, SourceColor, SourceId,
+    SourceSafety, SourceSafetyStore, SourceStore, Suggestion, Support, Table, TableKind, TableRef,
+    Value, asked_parameters, bind_parameters,
 };
 use editor_view::{EditorView, ExtraTemplates, FileBar, RunFiles};
 use lang_api::{
@@ -44,6 +44,7 @@ use crate::database_compare::{CompareSide, ConsoleOpen, SchemaCompareDialog};
 use crate::database_console_history::{ConsoleHistoryModal, OnConsoleRestore};
 use crate::database_console_manage::{OnConsoleRename, RenameConsoleModal};
 use crate::database_data::DatabaseDataView;
+use crate::database_datagrip::DataGripImportModal;
 use crate::database_diagram::DatabaseDiagramView;
 use crate::database_generator::{DataGeneratorDialog, GeneratorAction};
 use crate::database_go_to::{GoToObjectModal, OpenObject};
@@ -90,6 +91,9 @@ actions!(
 
 /// The context of the keys of the window: the panel's element carries it.
 const CONTEXT: &str = "Database";
+
+/// The command that opens the Import DataGrip Consoles window from a notice or Find Action.
+pub(crate) const DATAGRIP_IMPORT_COMMAND: &str = "database.import_datagrip";
 
 macro_rules! database_keys {
     ($(($keys:literal, $action:ident, $idea:expr, $mac:expr)),* $(,)?) => {
@@ -1047,6 +1051,10 @@ fn probe_with_helper(
 pub struct DatabasePanel {
     workspace: WeakEntity<Workspace>,
     state_dir: PathBuf,
+    /// The DataGrip configuration folders the window checks for consoles.
+    datagrip_roots: Vec<PathBuf>,
+    /// The DataGrip consoles that wait to be imported.
+    datagrip_consoles: Vec<DataGripConsole>,
     /// The texts the consoles held on their runs, as Local History keeps them.
     console_revisions: database::ConsoleHistory,
     focus: FocusHandle,
@@ -1282,6 +1290,8 @@ impl DatabasePanel {
             let mut panel = Self {
                 workspace,
                 state_dir: state_dir.clone(),
+                datagrip_roots: Vec::new(),
+                datagrip_consoles: Vec::new(),
                 focus: cx.focus_handle(),
                 support: support(),
                 sources: Vec::new(),
@@ -1444,6 +1454,11 @@ impl DatabasePanel {
     /// The sources of the project, as the tree shows them.
     pub fn sources(&self) -> Vec<Source> {
         self.sources.clone()
+    }
+
+    /// The source the tree has selected, when one is.
+    pub(crate) fn selected_source_id(&self) -> Option<SourceId> {
+        self.selected.clone()
     }
 
     /// The sources that the files of the project suggest.
@@ -2549,6 +2564,18 @@ impl DatabasePanel {
         self.selected.clone()
     }
 
+    /// The status line of the window, for the window tests.
+    #[cfg(test)]
+    pub(crate) fn status_for_test(&self) -> Option<String> {
+        self.status.clone()
+    }
+
+    /// The DataGrip consoles that wait to be imported, for the window tests.
+    #[cfg(test)]
+    pub(crate) fn datagrip_consoles_for_test(&self) -> Vec<DataGripConsole> {
+        self.datagrip_consoles.clone()
+    }
+
     /// Whether the source has an open helper session, for the window tests.
     #[cfg(test)]
     pub(crate) fn is_connected_for_test(&self, source: &SourceId) -> bool {
@@ -2965,6 +2992,109 @@ impl DatabasePanel {
             });
         }
         cx.notify();
+    }
+
+    /// Reads the DataGrip consoles that wait to be imported, saves the list and offers the
+    /// Import window in a notice when at least one console has queries.
+    #[allow(dead_code)]
+    pub(crate) fn check_datagrip_consoles(&mut self, roots: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let consoles = database::datagrip::pending_consoles(&roots, &self.state_dir);
+        self.datagrip_roots = roots;
+        self.set_datagrip_consoles(consoles, cx);
+    }
+
+    /// Runs [`Self::check_datagrip_consoles`] away from the thread of the window, so a slow
+    /// disk never holds the window.
+    pub(crate) fn start_datagrip_check(&mut self, roots: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.datagrip_roots = roots.clone();
+        let state_dir = self.state_dir.clone();
+        let job = cx
+            .background_executor()
+            .spawn(async move { database::datagrip::pending_consoles(&roots, &state_dir) });
+        cx.spawn(async move |this, cx| {
+            let consoles = job.await;
+            this.update(cx, |panel, cx| {
+                panel.set_datagrip_consoles(consoles, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn set_datagrip_consoles(&mut self, consoles: Vec<DataGripConsole>, cx: &mut Context<Self>) {
+        let found = consoles.len();
+        self.datagrip_consoles = consoles;
+        if found > 0
+            && let Some(workspace) = self.workspace.upgrade()
+        {
+            workspace.update(cx, |workspace, cx| {
+                workspace.notify_user_with_command(
+                    "DataGrip consoles",
+                    format!("Found {found} DataGrip console(s) with queries."),
+                    "Import…",
+                    DATAGRIP_IMPORT_COMMAND,
+                    cx,
+                );
+            });
+        }
+        cx.notify();
+    }
+
+    /// Opens the Import DataGrip Consoles window with the consoles that still wait to be
+    /// imported.
+    pub(crate) fn show_datagrip_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(handle) = window.window_handle().downcast::<Workspace>() {
+            self.window = Some(handle);
+        }
+        let consoles = if self.datagrip_roots.is_empty() {
+            self.datagrip_consoles.clone()
+        } else {
+            database::datagrip::pending_consoles(&self.datagrip_roots, &self.state_dir)
+        };
+        self.datagrip_consoles = consoles.clone();
+        self.show_modal_later(cx, move |panel, workspace, window, cx| {
+            DataGripImportModal::show(panel, consoles, workspace, window, cx)
+        });
+        cx.notify();
+    }
+
+    /// Writes the chosen consoles as new consoles of the target source, sets the status
+    /// and tells the user. Returns whether the write succeeded.
+    pub(crate) fn import_datagrip_consoles(
+        &mut self,
+        consoles: Vec<DataGripConsole>,
+        source: SourceId,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        match database::datagrip::import_consoles(&self.state_dir, &source, &consoles) {
+            Ok(paths) => {
+                let ids: HashSet<&str> =
+                    consoles.iter().map(|console| console.id.as_str()).collect();
+                self.datagrip_consoles
+                    .retain(|console| !ids.contains(console.id.as_str()));
+                let name = self.source_title(&source);
+                let message = format!("Imported {} DataGrip console(s) into {name}.", paths.len());
+                self.status = Some(message.clone());
+                if let Some(workspace) = self.workspace.upgrade() {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.notify_user("DataGrip Consoles", message.clone(), cx)
+                    });
+                }
+                cx.notify();
+                true
+            }
+            Err(error) => {
+                let message = format!("The DataGrip consoles are not imported: {error}");
+                self.status = Some(message.clone());
+                if let Some(workspace) = self.workspace.upgrade() {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.notify_error("DataGrip Consoles", message.clone(), cx)
+                    });
+                }
+                cx.notify();
+                false
+            }
+        }
     }
 
     /// Asks the store of the machine whether it can keep passwords, in the background:
@@ -6078,7 +6208,7 @@ impl DatabasePanel {
     /// The tables and views of every loaded database of every source, with their schemas and
     /// columns, as the Go to Database Object window lists them. The tree is not filtered
     /// here: an object of a folded branch is found too.
-    fn object_entries(&self) -> Vec<ObjectEntry> {
+    pub(crate) fn object_entries(&self) -> Vec<ObjectEntry> {
         let mut entries = Vec::new();
         for (source, database, tables) in database_tree::table_groups(&self.tree_input()) {
             let name = self.source_title(&source);
@@ -6143,6 +6273,21 @@ impl DatabasePanel {
             window,
             cx,
         );
+    }
+
+    /// Opens the object chosen in Search Everywhere: a table, view or column opens the data
+    /// of its table, and a database or schema unfolds and selects its row in the tree.
+    pub(crate) fn open_search_object(
+        &mut self,
+        entry: &ObjectEntry,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if entry.table.is_empty() {
+            self.reveal_object(entry, cx);
+        } else {
+            self.open_object(entry, window, cx);
+        }
     }
 
     /// Opens the table or view named at the caret of a SQL file, or the documentation of the
@@ -6465,6 +6610,8 @@ impl DatabasePanel {
         let drop_database_source = source.id.clone();
         let properties = panel.clone();
         let properties_source = source.id.clone();
+        let datagrip = panel.clone();
+        let datagrip_source = source.id.clone();
         let duplicate = panel.clone();
         let duplicate_source = source.id.clone();
         let connect = panel.clone();
@@ -6494,6 +6641,12 @@ impl DatabasePanel {
             MenuEntry::new("Properties", move |_, cx| {
                 properties.update(cx, |panel, cx| {
                     panel.open_data_sources(Opening::Edit(properties_source.clone()), cx)
+                });
+            }),
+            MenuEntry::new("Import DataGrip Consoles…", move |window, cx| {
+                datagrip.update(cx, |panel, cx| {
+                    panel.selected = Some(datagrip_source.clone());
+                    panel.show_datagrip_import(window, cx);
                 });
             }),
             MenuEntry::separator(),
@@ -9545,6 +9698,25 @@ impl DatabasePanel {
             }
         }
         let stroke = &event.keystroke;
+        // Typing over the tree opens its filter with the typed character, as in the IDE.
+        // A printable key without Ctrl, Alt or Platform starts the filter; Shift stays for
+        // capitals. Enter, Escape, the arrows and the F-keys have no printable character and
+        // remain the keys of the tree.
+        if self.tree_keys_apply(window)
+            && !stroke.modifiers.control
+            && !stroke.modifiers.alt
+            && !stroke.modifiers.platform
+            && let Some(text) = stroke.key_char.as_deref()
+            && text.chars().count() == 1
+            && !text.chars().any(char::is_control)
+        {
+            self.tree_filter_open = true;
+            self.tree_filter.key_with_clipboard(event, false, cx);
+            self.reveal_first_tree_match(cx);
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
         // F4 is Edit Source: the connection the tree shows selected opens in the Data Sources window.
         if stroke.key == "f4"
             && !stroke.modifiers.control
@@ -10853,7 +11025,7 @@ impl DatabasePanel {
         let paths = database_tree::paths(&rows);
         if let Some(index) = rows
             .iter()
-            .position(|row| row.kind == database_tree::Kind::Table)
+            .position(|row| matches!(row.action, database_tree::Action::Table { .. }))
         {
             self.tree_cursor = Some(paths[index].clone());
             self.tree_reveal = true;
@@ -10998,6 +11170,11 @@ impl DatabasePanel {
     #[cfg(test)]
     pub(crate) fn tree_filter_open_for_test(&self) -> bool {
         self.tree_filter_open
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tree_filter_text_for_test(&self) -> String {
+        self.tree_filter.text.clone()
     }
 
     /// The rows of the migrations above the sources: the tool, its files in the order it

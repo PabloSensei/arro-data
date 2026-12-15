@@ -3,12 +3,16 @@
 //! tooling starts here: no Git panel, no terminal, no agents, no language server, no IDE
 //! lock file.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use editor_view::Languages;
 use futures_util::StreamExt;
-use ui_kit::{AppContext, Context, Window};
-use workspace::{DATABASE_RESULTS_TOOL, DATABASE_TOOL, DockSide, Launch, OpenRequests, Workspace};
+use ui_kit::{AppContext, Context, Global, Window};
+use workspace::{
+    DATABASE_CONSOLES_TOOL, DATABASE_RESULTS_TOOL, DATABASE_TOOL, DockSide, Launch, OpenRequests,
+    Workspace,
+};
 
 use crate::database_panel;
 use crate::index::{ProjectIndex, SearchSetup};
@@ -28,6 +32,12 @@ const RUNTIME_FOUND_TEXT: &str = "The runtime is available. Database connections
 /// The width of the Database tool on a fresh profile: the tree of the sources, with the
 /// room the SQL editor beside it needs.
 const DATABASE_PANEL_WIDTH: f32 = 280.0;
+
+/// The DataGrip configuration folders the window checks for consoles at the start. The
+/// tests leave it unset so they never read the folders of the machine.
+pub struct DataGripRoots(pub Vec<PathBuf>);
+
+impl Global for DataGripRoots {}
 
 /// The runtime the window itself cannot work without: the database helper and the driver
 /// files need one, and the window asks the application whether the machine has it. The
@@ -62,6 +72,9 @@ pub fn run_data(
     near: Option<(f32, f32)>,
 ) {
     workspace::run(launch, near, requests, move |workspace, window, cx| {
+        if cx.try_global::<DataGripRoots>().is_none() {
+            cx.set_global(DataGripRoots(database::datagrip::default_roots()));
+        }
         install_data(
             workspace,
             languages,
@@ -163,7 +176,7 @@ pub(crate) fn install_data(
         database.set_results_dock(Some(DATABASE_RESULTS_TOOL))
     });
 
-    let results = database_panel::DatabaseResultsPanel::create(database.clone(), weak, cx);
+    let results = database_panel::DatabaseResultsPanel::create(database.clone(), weak.clone(), cx);
     let results_focus = results.read(cx).focus();
     workspace.set_dock(
         DockSide::Bottom,
@@ -172,7 +185,46 @@ pub(crate) fn install_data(
         Some(results_focus),
         cx,
     );
-    cx.set_global(database_panel::ActiveDatabase(database));
+
+    // The open SQL consoles in a tool window of their own in the left dock, beside the tree
+    // of the sources. The dock still opens on Database at the start.
+    let consoles = crate::database_consoles::DatabaseConsolesPanel::create(
+        weak,
+        database.clone(),
+        state_dir.clone(),
+        cx,
+    );
+    let consoles_focus = consoles.read(cx).focus();
+    workspace.set_dock(
+        DockSide::Left,
+        DATABASE_CONSOLES_TOOL,
+        consoles.clone().into(),
+        Some(consoles_focus),
+        cx,
+    );
+    cx.set_global(crate::database_consoles::ActiveDatabaseConsoles(consoles));
+    cx.set_global(database_panel::ActiveDatabase(database.clone()));
+    // The notice that finds DataGrip consoles uses this command as its button, so the
+    // command is in place before the check starts.
+    workspace.register_command(
+        database_panel::DATAGRIP_IMPORT_COMMAND,
+        "Import DataGrip Consoles…",
+        |_, window, cx| {
+            let Some(panel) = cx
+                .try_global::<database_panel::ActiveDatabase>()
+                .map(|active| active.0.clone())
+            else {
+                return;
+            };
+            panel.update(cx, |panel, cx| panel.show_datagrip_import(window, cx));
+        },
+    );
+    if let Some(roots) = cx
+        .try_global::<DataGripRoots>()
+        .map(|roots| roots.0.clone())
+    {
+        database.update(cx, |panel, cx| panel.start_datagrip_check(roots, cx));
+    }
     database_panel::install(state_dir, cx);
     workspace.show_tool(DATABASE_TOOL, window, cx);
 
