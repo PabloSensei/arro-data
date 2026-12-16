@@ -34,6 +34,20 @@ fn file_icons() -> FileIcons {
     .with_languages()
 }
 
+/// The name, the build and the update product of this binary.
+fn app_info() -> AppInfo {
+    AppInfo {
+        name: "Arro Data",
+        version: env!("IDE_VERSION"),
+        commit: env!("IDE_COMMIT"),
+        date: env!("IDE_BUILD_DATE"),
+        channel: env!("IDE_CHANNEL"),
+        updates: true,
+        logo: "brand/arro-data.svg",
+        report_problem_url: None,
+    }
+}
+
 /// `%LOCALAPPDATA%/Arro Data`, where the state and the caches live.
 fn state_folder() -> PathBuf {
     store::state_dir(base::app::product_folder())
@@ -140,16 +154,7 @@ fn main() -> ExitCode {
         settings_dir,
         icons: file_icons(),
         background: script.is_some(),
-        info: AppInfo {
-            name: "Arro Data",
-            version: env!("IDE_VERSION"),
-            commit: env!("IDE_COMMIT"),
-            date: env!("IDE_BUILD_DATE"),
-            channel: env!("IDE_CHANNEL"),
-            updates: false,
-            logo: "brand/arro-data.svg",
-            report_problem_url: None,
-        },
+        info: app_info(),
     };
     // The JDBC helper of the database window comes from the database support crate; the
     // driver files live in the state folder of this product. The window has no project, so
@@ -191,11 +196,19 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{Args, parse_args, script_of};
+    use super::{Args, app_info, parse_args, script_of};
     use std::path::PathBuf;
 
     fn parse(args: &[&str]) -> Result<Args, String> {
         parse_args(args.iter().map(|arg| arg.to_string()))
+    }
+
+    #[test]
+    fn the_binary_updates_from_the_releases_of_arro_data() {
+        let info = app_info();
+        assert_eq!(info.name, "Arro Data");
+        assert!(info.updates);
+        assert_eq!(info.update_product().name(), "Arro Data");
     }
 
     #[test]

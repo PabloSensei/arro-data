@@ -1417,7 +1417,10 @@ impl Workspace {
         }
         // A system without a release has nothing to fetch: a manual check only says so,
         // and no request leaves the machine.
-        if let Some(notice) = updater::manual_check_notice(updater::Platform::current()) {
+        let product = self.info.update_product();
+        if let Some(notice) =
+            updater::manual_check_notice_for(product, updater::Platform::current())
+        {
             if !automatic {
                 self.notify_user("No updates", notice, cx);
             }
@@ -1433,7 +1436,7 @@ impl Workspace {
             }
             return;
         };
-        let source = updater::UpdateSource::new();
+        let source = updater::UpdateSource::for_product(product);
         let install = updater::install_dir().ok();
         let check = cx.background_executor().spawn(async move {
             // A package install cannot replace its own files, so the notification points
@@ -1485,11 +1488,12 @@ impl Workspace {
 
     fn show_update(&mut self, release: updater::Release, package: bool, cx: &mut Context<Self>) {
         let version = release.version_text();
+        let fallback = format!("A newer version of {} is ready to install.", self.info.name);
         let line = release
             .notes
             .lines()
             .find(|line| !line.trim().is_empty())
-            .unwrap_or("A newer version of Arro is ready to install.")
+            .unwrap_or(&fallback)
             .trim()
             .to_owned();
         // A package install owns its folder: the package manager replaces it, and the
@@ -1520,7 +1524,7 @@ impl Workspace {
         self.show_balloon(
             Balloon {
                 level: NotificationLevel::Info,
-                title: format!("Arro {version} is available").into(),
+                title: format!("{} {version} is available", self.info.name).into(),
                 text: line.into(),
                 action: None,
                 buttons,
@@ -1559,11 +1563,15 @@ impl Workspace {
         let folder = self.state_dir.join("updates");
         self.installing_update = true;
         self.notify_user(
-            "Updating Arro",
-            format!("Downloading Arro {}...", release.version_text()),
+            format!("Updating {}", self.info.name),
+            format!(
+                "Downloading {} {}...",
+                self.info.name,
+                release.version_text()
+            ),
             cx,
         );
-        let source = updater::UpdateSource::new();
+        let source = updater::UpdateSource::for_product(self.info.update_product());
         let install_task = cx.background_executor().spawn(async move {
             let archive = source.download(&release, &folder)?;
             updater::stage(&archive, &install)
@@ -1624,7 +1632,7 @@ impl Workspace {
             Ok(()) => cx.quit(),
             Err(error) => self.notify_error(
                 "The update is installed",
-                format!("Restart Arro: {error}"),
+                format!("Restart {}: {error}", self.info.name),
                 cx,
             ),
         }

@@ -335,6 +335,8 @@ mod window_tests_usages_tabs;
 
 #[cfg(test)]
 mod window_tests_about;
+#[cfg(all(test, windows))]
+mod window_tests_data_update;
 #[cfg(test)]
 mod window_tests_menu_bar;
 
@@ -3024,3 +3026,6 @@ mod window_tests_data_datagrip;
 
 #[cfg(all(test, windows))]
 mod window_tests_data_consoles_panel;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_run_script;

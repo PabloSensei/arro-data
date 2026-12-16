@@ -5685,6 +5685,32 @@ impl DatabasePanel {
         self.execute_file(source, path, cx);
     }
 
+    /// Runs every statement of the open console of a source, as its toolbar Run Script
+    /// button does: no Choose Statement to Execute window, with the setting about the
+    /// first failure.
+    fn run_console_script(&mut self, source: SourceId, cx: &mut Context<Self>) {
+        let Some(path) = self.console_path(&source) else {
+            return;
+        };
+        let view = self.console_view(&path, cx);
+        if let Some(view) = &view {
+            view.update(cx, |view, cx| view.close_completion_list(cx));
+        }
+        let Some(text) = view
+            .as_ref()
+            .and_then(|view| view.read(cx).text())
+            .or_else(|| std::fs::read_to_string(&path).ok())
+        else {
+            return;
+        };
+        if text.trim().is_empty() {
+            return;
+        }
+        self.record_console_history(&path, &text);
+        let database = self.console_database_of(&path);
+        self.run_script_in(source, database, text, cx);
+    }
+
     /// Runs the statement under the caret or the selection of a `.sql` file: the console
     /// of a source or a script of the project, which the row above the text runs. A caret
     /// that offers more than one part of the text opens the Choose Statement to Execute
@@ -7944,6 +7970,33 @@ impl DatabasePanel {
         .detach();
     }
 
+    /// Opens a console file that exists already in the SQL Consoles list as a tab of the
+    /// window.
+    pub(crate) fn open_console_from_list(
+        &mut self,
+        source: SourceId,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_console_tab(source, path, window, cx);
+    }
+
+    /// Opens a new console of the selected source, or of the first source, from the SQL
+    /// Consoles list.
+    pub(crate) fn new_console_from_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let source = self
+            .selected_source_id()
+            .filter(|id| self.sources.iter().any(|source| &source.id == id))
+            .or_else(|| self.sources.first().map(|source| source.id.clone()));
+        let Some(source) = source else {
+            self.status = Some("Add a data source first.".into());
+            cx.notify();
+            return;
+        };
+        self.new_console_tab(source, None, None, window, cx);
+    }
+
     /// Opens the console files of an import in tabs of the window.
     pub(crate) fn open_imported_consoles(
         &mut self,
@@ -8917,9 +8970,18 @@ impl DatabasePanel {
             .unwrap_or_default()
     }
 
-    /// Opens the Rename form of the row the keys are on: a schema or a table.
+    /// Opens the Rename form of the row the keys are on: a database, a schema or a table.
     fn rename_of_row(&mut self, action: &database_tree::Action, cx: &mut Context<Self>) {
         match action {
+            database_tree::Action::Database { source, database } => {
+                self.open_manage(
+                    source.clone(),
+                    ManageKind::RenameDatabase,
+                    database.clone(),
+                    None,
+                    cx,
+                );
+            }
             database_tree::Action::Fold(database_tree::Fold::Schema { source, schema })
                 if !schema.is_empty() =>
             {
@@ -8946,6 +9008,80 @@ impl DatabasePanel {
             }
             _ => {}
         }
+    }
+
+    /// Deletes the row the keys are on, each kind of node as its menu takes it: a source asks
+    /// to be removed, a database, a schema, a table or a view opens its form or confirmation,
+    /// and an index opens the Drop Index window.
+    fn delete_of_row(
+        &mut self,
+        rows: &[database_tree::Entry],
+        index: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = rows.get(index) else {
+            return;
+        };
+        match &row.action {
+            database_tree::Action::Source(source) => self.remove_source_asked(source.clone(), cx),
+            database_tree::Action::Database { source, database } => self.open_manage(
+                source.clone(),
+                ManageKind::DropDatabase,
+                database.clone(),
+                None,
+                cx,
+            ),
+            database_tree::Action::Fold(database_tree::Fold::Schema { source, schema })
+                if !schema.is_empty() =>
+            {
+                let database = database_before_row(rows, index, source);
+                self.open_manage(
+                    source.clone(),
+                    ManageKind::DropSchema,
+                    schema.clone(),
+                    database,
+                    cx,
+                );
+            }
+            database_tree::Action::Table {
+                source,
+                database,
+                table,
+            } => {
+                self.ask_table_action(
+                    source.clone(),
+                    database.clone(),
+                    table.clone(),
+                    TableAction::Drop,
+                    cx,
+                );
+            }
+            database_tree::Action::None if row.kind == database_tree::Kind::Index => {
+                if let Some((source, database, table, index)) =
+                    self.index_target_for_row(rows, index)
+                {
+                    self.open_drop_index(source, database, table, index, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Opens the Drop Index window of an index row, as the Drop Index item of its menu does.
+    fn open_drop_index(
+        &mut self,
+        source: SourceId,
+        database: Option<String>,
+        table: Table,
+        index: Index,
+        cx: &mut Context<Self>,
+    ) {
+        let dialect = self.dialect_of(&source);
+        self.show_modal_later(cx, move |_panel, workspace, window, cx| {
+            DropIndexModal::show(
+                source, database, table, index, dialect, workspace, window, cx,
+            );
+        });
     }
 
     /// Whether the console of a database runs its statements at once.
@@ -10151,11 +10287,8 @@ impl DatabasePanel {
             }
             TreeKey::NewSource => self.open_data_sources(Opening::New, cx),
             TreeKey::Delete => {
-                // Only a source goes, and it goes as the Remove item of its menu takes it.
-                if let Some(database_tree::Action::Source(source)) =
-                    current.map(|index| &rows[index].action)
-                {
-                    self.remove_source_asked(source.clone(), cx);
+                if let Some(index) = current {
+                    self.delete_of_row(&rows, index, cx);
                 }
             }
             TreeKey::Rename => {
@@ -10388,16 +10521,13 @@ impl DatabasePanel {
         let drop_index = index;
         let drop_entry = MenuEntry::new("Drop Index…", move |_window, cx| {
             drop.update(cx, |panel, cx| {
-                let dialect = panel.dialect_of(&drop_source);
-                let source = drop_source.clone();
-                let database = drop_database.clone();
-                let table = drop_table.clone();
-                let index = drop_index.clone();
-                panel.show_modal_later(cx, move |_panel, workspace, window, cx| {
-                    DropIndexModal::show(
-                        source, database, table, index, dialect, workspace, window, cx,
-                    );
-                });
+                panel.open_drop_index(
+                    drop_source.clone(),
+                    drop_database.clone(),
+                    drop_table.clone(),
+                    drop_index.clone(),
+                    cx,
+                );
             });
         });
         let Some(workspace) = self.workspace.upgrade() else {
@@ -11592,6 +11722,25 @@ impl DatabasePanel {
                     }))
                 }),
             );
+            // Run Script runs every statement of the console, without the Choose Statement
+            // window that Execute opens over a text of several parts.
+            let script_id = id.clone();
+            let run_script = icon_button(
+                "database-console-run-script",
+                "run/restart",
+                "Run Script",
+                None,
+                theme,
+            )
+            .debug_selector(|| "database-console-run-script".to_owned());
+            bar =
+                bar.child(if connected {
+                    run_script.on_click(cx.listener(move |this, _, _, cx| {
+                        this.run_console_script(script_id.clone(), cx)
+                    }))
+                } else {
+                    run_script.opacity(0.4)
+                });
             // The Stop square is drawn only while a statement runs: over an empty result it
             // would look like a checkbox with no label.
             if running {
@@ -13690,6 +13839,49 @@ fn sql_file_bar(
             })
         }
         None => execute.opacity(0.4),
+    });
+    // Run Script runs every statement of the file, without the Choose Statement window
+    // that Execute opens over a text of several parts.
+    let run_script = icon_button(
+        "database-sql-run-script",
+        "run/restart",
+        "Run Script",
+        None,
+        &theme,
+    )
+    .debug_selector(|| "database-sql-run-script".to_owned());
+    bar = bar.child(match &source {
+        Some(source) => {
+            let panel = panel.clone();
+            let source = source.clone();
+            let target = target.clone();
+            run_script.on_click(move |_, window, cx: &mut App| {
+                let workspace = panel.read(cx).workspace.clone();
+                let dock = panel.read(cx).results_dock().unwrap_or(DATABASE_TOOL);
+                workspace
+                    .update(cx, |workspace, cx| workspace.show_tool(dock, window, cx))
+                    .ok();
+                let view = panel.read(cx).workspace.upgrade().and_then(|workspace| {
+                    workspace
+                        .read(cx)
+                        .view_of(&target)
+                        .and_then(|view| view.downcast::<EditorView>().ok())
+                });
+                let text = view
+                    .as_ref()
+                    .and_then(|view| view.read(cx).text())
+                    .or_else(|| std::fs::read_to_string(&target).ok());
+                let Some(text) = text else {
+                    return;
+                };
+                panel.update(cx, |panel, cx| {
+                    panel.record_console_history(&target, &text);
+                    let database = panel.console_database_of(&target);
+                    panel.run_script_in(source.clone(), database, text, cx);
+                });
+            })
+        }
+        None => run_script.opacity(0.4),
     });
     // Stop keeps its place without a statement in flight, grey as in DataGrip, so the row
     // does not move under the pointer when a statement starts.

@@ -9,13 +9,14 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use database::{
-    Column, ColumnKind, DriverKind, Event, ResultSet, Source, SourceId, Table, TableKind,
+    Column, ColumnKind, DriverKind, Event, Index, ResultSet, Source, SourceId, Table, TableKind,
 };
 use ui_kit::Modifiers;
 use ui_kit::gpui;
 use ui_kit::gpui::{MouseButton, TestAppContext, VisualTestContext, WindowHandle};
 use workspace::{DATABASE_TOOL, Workspace};
 
+use crate::database_index_manage::DropIndexModal;
 use crate::database_panel::{ActiveDatabase, DatabasePanel};
 use crate::window_tests::{
     bounds_of, click, draw, open_window, press, sample_project, type_text, wait_for_signal,
@@ -57,6 +58,31 @@ fn owners() -> Table {
             column("ID", "INTEGER", false, true),
             column("NAME", "VARCHAR(40)", false, false),
         ],
+        indexes: Vec::new(),
+        foreign_keys: Vec::new(),
+        partial: false,
+    }
+}
+
+/// `REPORTS.EVENTS` of the `analytics` database with an index on its kind.
+fn indexed_reports() -> Table {
+    Table {
+        indexes: vec![Index {
+            name: "IX_EVENTS_KIND".into(),
+            unique: false,
+            columns: vec!["KIND".into()],
+        }],
+        ..reports()
+    }
+}
+
+/// `REPORTS.EVENT_TOTALS`, a view of the `analytics` database.
+fn totals() -> Table {
+    Table {
+        schema: "REPORTS".into(),
+        name: "EVENT_TOTALS".into(),
+        kind: TableKind::View,
+        columns: vec![column("KIND", "VARCHAR(40)", true, false)],
         indexes: Vec::new(),
         foreign_keys: Vec::new(),
         partial: false,
@@ -185,6 +211,29 @@ fn queries(cx: &TestAppContext, panel: &gpui::Entity<DatabasePanel>) -> Vec<Stri
 /// The database the active result tab ran against.
 fn result_database(cx: &TestAppContext, panel: &gpui::Entity<DatabasePanel>) -> Option<String> {
     panel.read_with(cx, |panel, _| panel.active_result_database_for_test())
+}
+
+/// The Drop Index window, when it is the overlay of the window.
+fn drop_index_of(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Workspace>,
+) -> Option<gpui::Entity<DropIndexModal>> {
+    window
+        .read_with(cx, |workspace, _| workspace.overlay_view())
+        .ok()
+        .flatten()
+        .and_then(|view| view.downcast::<DropIndexModal>().ok())
+}
+
+/// Gives the keyboard to the tree, so its keys go to the panel.
+fn focus_tree(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Workspace>,
+    panel: &gpui::Entity<DatabasePanel>,
+) {
+    let focus = panel.read_with(cx, |panel, _| panel.focus());
+    with_window(cx, window, |window, cx| window.focus(&focus, cx));
+    draw(cx, window);
 }
 
 #[gpui::test]
@@ -378,4 +427,251 @@ fn schema_and_table_forms_of_another_database_target_it(cx: &mut TestAppContext)
     press(cx, window, "escape");
     draw(cx, window);
     assert!(!pending(cx, &panel));
+}
+
+#[gpui::test]
+fn shift_f6_on_a_database_node_opens_the_rename_form_and_sends_alter(cx: &mut TestAppContext) {
+    let (window, panel) = tree(cx, "database-keys-rename-database");
+
+    click(cx, window, "database-database-analytics");
+    draw(cx, window);
+    focus_tree(cx, window, &panel);
+    press(cx, window, "shift-f6");
+    draw(cx, window);
+    assert!(
+        pending(cx, &panel),
+        "Shift+F6 opens the form of the database"
+    );
+    assert_eq!(
+        preview(cx, &panel),
+        Some("ALTER DATABASE \"analytics\" RENAME TO \"analytics\";".to_owned()),
+        "the form begins with the name of the node"
+    );
+    assert_eq!(
+        target_database(cx, &panel),
+        None,
+        "the statement names the database and runs on the connection of the source"
+    );
+    assert!(
+        queries(cx, &panel).is_empty(),
+        "nothing is sent when the form opens"
+    );
+
+    click(cx, window, "database-manage-name");
+    press(cx, window, "ctrl-a");
+    type_text(cx, window, "reporting");
+    draw(cx, window);
+    assert_eq!(
+        preview(cx, &panel),
+        Some("ALTER DATABASE \"analytics\" RENAME TO \"reporting\";".to_owned())
+    );
+
+    click(cx, window, "database-manage-execute");
+    wait_for_signal(cx, "the ALTER DATABASE statement", |cx| {
+        queries(cx, &panel)
+            .iter()
+            .any(|sql| sql == "ALTER DATABASE \"analytics\" RENAME TO \"reporting\"")
+    });
+    assert_eq!(
+        result_database(cx, &panel),
+        None,
+        "the rename ran on the connection of the source"
+    );
+}
+
+#[gpui::test]
+fn delete_on_a_database_node_opens_drop_database_without_sending(cx: &mut TestAppContext) {
+    let (window, panel) = tree(cx, "database-keys-delete-database");
+
+    click(cx, window, "database-database-analytics");
+    draw(cx, window);
+    focus_tree(cx, window, &panel);
+    press(cx, window, "delete");
+    draw(cx, window);
+    assert!(
+        pending(cx, &panel),
+        "Delete opens the drop form of the database"
+    );
+    assert_eq!(
+        preview(cx, &panel),
+        Some("DROP DATABASE \"analytics\";".to_owned()),
+        "the name of the database comes from the node"
+    );
+    assert_eq!(target_database(cx, &panel), None);
+    assert!(
+        queries(cx, &panel).is_empty(),
+        "nothing is sent before Execute"
+    );
+
+    press(cx, window, "escape");
+    draw(cx, window);
+    assert!(!pending(cx, &panel), "Escape closes the form");
+    assert!(
+        queries(cx, &panel).is_empty(),
+        "Escape sends nothing to the database"
+    );
+}
+
+#[gpui::test]
+fn delete_on_a_schema_node_opens_drop_schema_of_its_database(cx: &mut TestAppContext) {
+    let (window, panel) = tree(cx, "database-keys-delete-schema");
+    panel.update(cx, |panel, cx| {
+        panel.database_tables_for_test(SourceId::new(SOURCE), "analytics", vec![reports()], cx);
+    });
+    draw(cx, window);
+    click(cx, window, "database-database-analytics");
+    draw(cx, window);
+    click(cx, window, "database-schema-REPORTS");
+    draw(cx, window);
+    focus_tree(cx, window, &panel);
+    press(cx, window, "delete");
+    draw(cx, window);
+    assert!(
+        pending(cx, &panel),
+        "Delete opens the drop form of the schema"
+    );
+    assert_eq!(
+        preview(cx, &panel),
+        Some("DROP SCHEMA \"REPORTS\";".to_owned())
+    );
+    assert_eq!(
+        target_database(cx, &panel),
+        Some("analytics".to_owned()),
+        "the drop of a schema runs in its database"
+    );
+    assert!(
+        queries(cx, &panel).is_empty(),
+        "nothing is sent before Execute"
+    );
+
+    press(cx, window, "escape");
+    draw(cx, window);
+    assert!(!pending(cx, &panel));
+}
+
+#[gpui::test]
+fn delete_on_a_table_opens_the_drop_confirmation_and_sends_drop_table(cx: &mut TestAppContext) {
+    let (window, panel) = tree(cx, "database-keys-delete-table");
+    panel.update(cx, |panel, cx| {
+        panel.database_tables_for_test(SourceId::new(SOURCE), "analytics", vec![reports()], cx);
+    });
+    draw(cx, window);
+    click(cx, window, "database-database-analytics");
+    draw(cx, window);
+    click(cx, window, "database-table-EVENTS");
+    draw(cx, window);
+    focus_tree(cx, window, &panel);
+    press(cx, window, "delete");
+    draw(cx, window);
+    assert!(
+        panel.read_with(cx, |panel, _| panel.table_action_pending_for_test()),
+        "Delete on a table opens the confirmation of the drop"
+    );
+    assert!(
+        queries(cx, &panel).is_empty(),
+        "nothing is sent before the user confirms"
+    );
+
+    click(cx, window, "database-table-action-confirm");
+    wait_for_signal(cx, "the DROP TABLE statement", |cx| {
+        queries(cx, &panel)
+            .iter()
+            .any(|sql| sql == "DROP TABLE \"REPORTS\".\"EVENTS\"")
+    });
+    assert_eq!(
+        result_database(cx, &panel),
+        Some("analytics".to_owned()),
+        "the statement ran in the database of the table"
+    );
+}
+
+#[gpui::test]
+fn delete_on_a_view_opens_the_drop_confirmation_and_sends_drop_view(cx: &mut TestAppContext) {
+    let (window, panel) = tree(cx, "database-keys-delete-view");
+    panel.update(cx, |panel, cx| {
+        panel.database_tables_for_test(SourceId::new(SOURCE), "analytics", vec![totals()], cx);
+    });
+    draw(cx, window);
+    click(cx, window, "database-database-analytics");
+    draw(cx, window);
+    click(cx, window, "database-table-EVENT_TOTALS");
+    draw(cx, window);
+    focus_tree(cx, window, &panel);
+    press(cx, window, "delete");
+    draw(cx, window);
+    assert!(
+        panel.read_with(cx, |panel, _| panel.table_action_pending_for_test()),
+        "Delete on a view opens the confirmation of the drop"
+    );
+    assert!(
+        queries(cx, &panel).is_empty(),
+        "nothing is sent before the user confirms"
+    );
+
+    click(cx, window, "database-table-action-confirm");
+    wait_for_signal(cx, "the DROP VIEW statement", |cx| {
+        queries(cx, &panel)
+            .iter()
+            .any(|sql| sql == "DROP VIEW \"REPORTS\".\"EVENT_TOTALS\"")
+    });
+    assert_eq!(
+        result_database(cx, &panel),
+        Some("analytics".to_owned()),
+        "the statement ran in the database of the view"
+    );
+}
+
+#[gpui::test]
+fn delete_on_an_index_opens_the_drop_index_window(cx: &mut TestAppContext) {
+    let (window, panel) = tree(cx, "database-keys-delete-index");
+    panel.update(cx, |panel, cx| {
+        panel.database_tables_for_test(
+            SourceId::new(SOURCE),
+            "analytics",
+            vec![indexed_reports()],
+            cx,
+        );
+    });
+    draw(cx, window);
+    click(cx, window, "database-database-analytics");
+    draw(cx, window);
+    click(cx, window, "database-table-EVENTS");
+    draw(cx, window);
+    focus_tree(cx, window, &panel);
+    // Right opens the table, Down goes over its columns to the indexes, Right opens them and
+    // Down lands on the index row, which scrolls into view.
+    press(cx, window, "right");
+    draw(cx, window);
+    for _ in 0..5 {
+        press(cx, window, "down");
+    }
+    draw(cx, window);
+    press(cx, window, "right");
+    draw(cx, window);
+    press(cx, window, "down");
+    draw(cx, window);
+    press(cx, window, "delete");
+    draw(cx, window);
+    let dialog = drop_index_of(cx, window).expect("Delete opens the Drop Index window");
+    assert_eq!(
+        dialog
+            .read_with(cx, |dialog, _| dialog.sql_for_test())
+            .as_deref(),
+        Some("DROP INDEX \"REPORTS\".\"IX_EVENTS_KIND\";")
+    );
+    assert!(
+        queries(cx, &panel).is_empty(),
+        "nothing is sent before the user confirms"
+    );
+
+    press(cx, window, "escape");
+    draw(cx, window);
+    assert!(
+        drop_index_of(cx, window).is_none(),
+        "Escape closes the Drop Index window"
+    );
+    assert!(
+        queries(cx, &panel).is_empty(),
+        "Escape sends nothing to the database"
+    );
 }

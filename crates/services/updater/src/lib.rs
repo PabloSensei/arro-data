@@ -81,8 +81,88 @@ impl Platform {
     }
 }
 
+/// The product whose releases the updater reads. The archive and the texts of a
+/// release are named after it, and each product publishes its own releases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Product {
+    Arro,
+    ArroData,
+}
+
+impl Product {
+    /// The product of a build called `name`.
+    pub fn for_name(name: &str) -> Self {
+        if name == "Arro Data" {
+            Self::ArroData
+        } else {
+            Self::Arro
+        }
+    }
+
+    /// The name of the product in the interface.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Arro => "Arro",
+            Self::ArroData => "Arro Data",
+        }
+    }
+
+    /// The GitHub API address of the latest release of the product.
+    pub const fn releases_url(self) -> &'static str {
+        match self {
+            Self::Arro => RELEASES_URL,
+            Self::ArroData => RELEASES_URL_ARRO_DATA,
+        }
+    }
+
+    /// The prefix of the release assets of the product: `arro` or `arro-data`.
+    pub const fn asset_prefix(self) -> &'static str {
+        match self {
+            Self::Arro => "arro",
+            Self::ArroData => "arro-data",
+        }
+    }
+
+    /// Whether the product publishes a release for `platform`.
+    pub const fn supports(self, platform: Platform) -> bool {
+        match self {
+            Self::Arro => true,
+            Self::ArroData => matches!(platform, Platform::WindowsX86_64 | Platform::LinuxX86_64),
+        }
+    }
+
+    /// What a manual "Check for Updates" says on a system without a release of the
+    /// product.
+    pub const fn no_release_notice(self) -> &'static str {
+        match self {
+            Self::Arro => NO_RELEASE_NOTICE,
+            Self::ArroData => NO_RELEASE_NOTICE_ARRO_DATA,
+        }
+    }
+
+    /// The archive of `version` for `platform`, or `None` when the product publishes no
+    /// release for that system.
+    pub fn archive_name_for(self, version: &Version, platform: Option<Platform>) -> Option<String> {
+        let platform = platform.filter(|platform| self.supports(*platform))?;
+        Some(format!(
+            "{}-{version}-{}.{}",
+            self.asset_prefix(),
+            platform.name(),
+            platform.archive_extension()
+        ))
+    }
+
+    /// The AppImage of `version`, named after the product.
+    pub fn image_name(self, version: &Version) -> String {
+        format!("{}-{version}-{APPIMAGE_SUFFIX}", self.asset_prefix())
+    }
+}
+
 /// Where the latest release is described.
 pub const RELEASES_URL: &str = "https://api.github.com/repos/PabloSensei/arro/releases/latest";
+/// Where the latest release of Arro Data is described.
+pub const RELEASES_URL_ARRO_DATA: &str =
+    "https://api.github.com/repos/PabloSensei/arro-data/releases/latest";
 /// Replaces [`RELEASES_URL`], for tests and for a moved repository. A debug build
 /// takes it; a release build takes it only with [`ALLOW_UPDATE_URL_ENV`] set to `1`.
 pub const UPDATE_URL_ENV: &str = "ARRO_UPDATE_URL";
@@ -110,6 +190,9 @@ pub const PLATFORM: &str = match Platform::current() {
 /// leaves the machine there.
 pub const NO_RELEASE_NOTICE: &str =
     "Updates are not available for this system; build Arro from source to update.";
+/// What a manual "Check for Updates" says on a system without an Arro Data release.
+pub const NO_RELEASE_NOTICE_ARRO_DATA: &str =
+    "Updates are not available for this system; build Arro Data from source to update.";
 /// The list of files the installed release brought, one relative path per line. It
 /// tells the first start after an update which folders of the old release are gone.
 pub const MANIFEST_FILE: &str = "install.manifest";
@@ -159,9 +242,10 @@ impl Release {
     }
 }
 
-/// Where the release information comes from.
+/// Where the release information comes from and which product's release it describes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpdateSource {
+    product: Product,
     url: String,
 }
 
@@ -172,15 +256,32 @@ impl Default for UpdateSource {
 }
 
 impl UpdateSource {
-    /// [`RELEASES_URL`], unless a build that may take [`UPDATE_URL_ENV`] names another
-    /// address.
+    /// [`RELEASES_URL`] of Arro, unless a build that may take [`UPDATE_URL_ENV`] names
+    /// another address.
     pub fn new() -> Self {
-        let url = update_url_override().unwrap_or_else(|| RELEASES_URL.to_owned());
-        Self { url }
+        Self::for_product(Product::Arro)
+    }
+
+    /// The latest release of `product`: its [`Product::releases_url`], unless a build that
+    /// may take [`UPDATE_URL_ENV`] names another address.
+    pub fn for_product(product: Product) -> Self {
+        let url = update_url_override().unwrap_or_else(|| product.releases_url().to_owned());
+        Self { product, url }
     }
 
     pub fn with_url(url: impl Into<String>) -> Self {
-        Self { url: url.into() }
+        Self::with_product_url(Product::Arro, url)
+    }
+
+    pub fn with_product_url(product: Product, url: impl Into<String>) -> Self {
+        Self {
+            product,
+            url: url.into(),
+        }
+    }
+
+    pub fn product(&self) -> Product {
+        self.product
     }
 
     pub fn url(&self) -> &str {
@@ -188,14 +289,17 @@ impl UpdateSource {
     }
 
     /// The newer release, or `None` when the running version is the latest. Prereleases
-    /// and drafts are skipped. A system without a release has nothing to update to, so
-    /// no request is made there.
+    /// and drafts are skipped. A system without a release of the product has nothing to
+    /// update to, so no request is made there.
     pub fn check(&self, current: &Version) -> Result<Option<Release>, Error> {
-        if Platform::current().is_none() {
+        let Some(platform) = Platform::current() else {
+            return Ok(None);
+        };
+        if !self.product.supports(platform) {
             return Ok(None);
         }
         let text = self.fetch_text(self.url.as_str())?;
-        let Some(release) = parse_release(&text)? else {
+        let Some(release) = parse_release_for(self.product, &text)? else {
             return Ok(None);
         };
         Ok((release.version > *current).then_some(release))
@@ -395,15 +499,24 @@ fn update_url_override_allowed() -> bool {
     cfg!(debug_assertions) || std::env::var(ALLOW_UPDATE_URL_ENV).is_ok_and(|value| value == "1")
 }
 
-/// The release in a GitHub Releases response. `None` for a draft, a prerelease and a
+/// The Arro release in a GitHub Releases response. `None` for a draft, a prerelease and a
 /// system without a release of its own. The file of the release is the AppImage when the
 /// program runs from one, the archive of the platform otherwise.
 pub fn parse_release(text: &str) -> Result<Option<Release>, Error> {
-    parse_release_of(text, std::env::var_os(APPIMAGE_ENV).as_deref())
+    parse_release_for(Product::Arro, text)
 }
 
-/// [`parse_release`] for the value of `APPIMAGE`, which tests pass in themselves.
-fn parse_release_of(text: &str, appimage: Option<&OsStr>) -> Result<Option<Release>, Error> {
+/// The release of `product` in a GitHub Releases response, as [`parse_release`] reads it.
+pub fn parse_release_for(product: Product, text: &str) -> Result<Option<Release>, Error> {
+    parse_release_of_product(product, text, std::env::var_os(APPIMAGE_ENV).as_deref())
+}
+
+/// [`parse_release_for`] for the value of `APPIMAGE`, which tests pass in themselves.
+fn parse_release_of_product(
+    product: Product,
+    text: &str,
+    appimage: Option<&OsStr>,
+) -> Result<Option<Release>, Error> {
     let response: GithubRelease =
         serde_json::from_str(text).map_err(|error| Error::InvalidJson(error.to_string()))?;
     if response.draft || response.prerelease {
@@ -414,7 +527,7 @@ fn parse_release_of(text: &str, appimage: Option<&OsStr>) -> Result<Option<Relea
     if !version.pre.is_empty() {
         return Ok(None);
     }
-    let Some(expected) = asset_name_of(&version, appimage) else {
+    let Some(expected) = asset_name_of_product(product, &version, appimage) else {
         return Ok(None);
     };
     let checksum_name = format!("{expected}.sha256");
@@ -446,16 +559,27 @@ pub fn parse_tag(tag: &str) -> Result<Version, Error> {
     Version::parse(text).map_err(|_| Error::InvalidVersion(tag.to_owned()))
 }
 
-/// What the archive of `version` is called on `platform`. `None` when the project
-/// publishes no release for that system: there is nothing to update to.
+/// [`parse_release_of_product`] for an Arro release, which the tests of the AppImage call
+/// directly.
+#[cfg(test)]
+fn parse_release_of(text: &str, appimage: Option<&OsStr>) -> Result<Option<Release>, Error> {
+    parse_release_of_product(Product::Arro, text, appimage)
+}
+
+/// What the archive of `version` is called on `platform` for `product`. `None` when the
+/// product publishes no release for that system: there is nothing to update to.
+pub fn archive_name_for_product(
+    product: Product,
+    version: &Version,
+    platform: Option<Platform>,
+) -> Option<String> {
+    product.archive_name_for(version, platform)
+}
+
+/// What the archive of an Arro release of `version` is called on `platform`. `None` when
+/// the project publishes no release for that system: there is nothing to update to.
 pub fn archive_name_for(version: &Version, platform: Option<Platform>) -> Option<String> {
-    platform.map(|platform| {
-        format!(
-            "arro-{version}-{}.{}",
-            platform.name(),
-            platform.archive_extension()
-        )
-    })
+    archive_name_for_product(Product::Arro, version, platform)
 }
 
 /// What the archive of `version` is called on this build's platform.
@@ -466,7 +590,7 @@ pub fn archive_name(version: &Version) -> Option<String> {
 /// What the image of `version` is called: `arro-0.2.0-x86_64.AppImage`, the name
 /// `appimagetool` writes and the release publishes next to the archives.
 pub fn appimage_name(version: &Version) -> String {
-    format!("arro-{version}-{APPIMAGE_SUFFIX}")
+    Product::Arro.image_name(version)
 }
 
 /// The image the program was started from, or `None` when it was unpacked from an
@@ -486,21 +610,49 @@ fn appimage_path_of(value: Option<&OsStr>) -> Option<PathBuf> {
 /// runs from one, the archive of the platform otherwise. The checksum of the release is
 /// the same name with `.sha256` after it.
 pub fn asset_name(version: &Version) -> Option<String> {
-    asset_name_of(version, std::env::var_os(APPIMAGE_ENV).as_deref())
+    asset_name_for_product(Product::Arro, version)
 }
 
-/// [`asset_name`] for the value of `APPIMAGE`.
-fn asset_name_of(version: &Version, appimage: Option<&OsStr>) -> Option<String> {
+/// [`asset_name`] for the release of `product`.
+pub fn asset_name_for_product(product: Product, version: &Version) -> Option<String> {
+    asset_name_of_product(product, version, std::env::var_os(APPIMAGE_ENV).as_deref())
+}
+
+/// [`asset_name_for_product`] for the value of `APPIMAGE`, which tests pass in themselves.
+fn asset_name_of_product(
+    product: Product,
+    version: &Version,
+    appimage: Option<&OsStr>,
+) -> Option<String> {
     match appimage_path_of(appimage) {
-        Some(_) => Some(appimage_name(version)),
-        None => archive_name(version),
+        Some(_) => Some(product.image_name(version)),
+        None => product.archive_name_for(version, Platform::current()),
     }
 }
 
-/// The message a manual "Check for Updates" shows on `platform`, or `None` when the
-/// project publishes a release for it and the check may ask the server.
+/// [`asset_name_of_product`] for an Arro release, which the tests of the AppImage call
+/// directly.
+#[cfg(test)]
+fn asset_name_of(version: &Version, appimage: Option<&OsStr>) -> Option<String> {
+    asset_name_of_product(Product::Arro, version, appimage)
+}
+
+/// The message a manual "Check for Updates" shows on `platform` for an Arro build, or
+/// `None` when the project publishes a release for it and the check may ask the server.
 pub fn manual_check_notice(platform: Option<Platform>) -> Option<&'static str> {
-    platform.is_none().then_some(NO_RELEASE_NOTICE)
+    manual_check_notice_for(Product::Arro, platform)
+}
+
+/// The message a manual "Check for Updates" shows on `platform` for `product`, or `None`
+/// when the product publishes a release for it and the check may ask the server.
+pub fn manual_check_notice_for(
+    product: Product,
+    platform: Option<Platform>,
+) -> Option<&'static str> {
+    match platform {
+        Some(platform) if product.supports(platform) => None,
+        _ => Some(product.no_release_notice()),
+    }
 }
 
 /// A version string such as `0.1.0` as a version, for the running build.
@@ -1857,6 +2009,8 @@ mod tests {
 
 #[cfg(test)]
 mod appimage_tests;
+#[cfg(test)]
+mod data_tests;
 #[cfg(test)]
 mod package_tests;
 #[cfg(test)]

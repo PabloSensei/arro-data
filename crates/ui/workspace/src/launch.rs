@@ -65,6 +65,11 @@ impl AppInfo {
         self.updates
     }
 
+    /// The product whose releases this build updates from.
+    pub fn update_product(&self) -> updater::Product {
+        updater::Product::for_name(self.name)
+    }
+
     /// The short label next to the project name.
     pub fn channel_label(&self) -> &'static str {
         if self.channel == "dev" {
@@ -533,6 +538,16 @@ mod product_tests {
             info.report_problem_url,
             Some("https://github.com/PabloSensei/arro/issues/new")
         );
+    }
+
+    #[test]
+    fn the_updates_follow_the_product_name() {
+        assert_eq!(AppInfo::default().update_product().name(), "Arro");
+        let data = AppInfo {
+            name: "Arro Data",
+            ..AppInfo::default()
+        };
+        assert_eq!(data.update_product().name(), "Arro Data");
     }
 }
 

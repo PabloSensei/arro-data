@@ -42,7 +42,7 @@
 </p>
 
 > [!NOTE]
-> **Arro Data `0.4.1`** brings smart database search: fuzzy, token and camelCase matching (`test_table` finds `TEST_DATA_BASE_TABLE`), type-to-search in the Database tree that opens the best match on `Enter`, and a **Database** group in **Search Everywhere** on `Double Shift` beside files, symbols, actions, and settings. It also imports the SQL consoles of DataGrip on startup or from the source menu (a notice with `Import…`, a console picker, the target source, and no repeated imports), and adds the **SQL Consoles** tool window on the left stripe with every open console and the active one highlighted. The 0.4.1 patch adds database management actions (`New Schema…`, `Rename Database…`, `Drop Database…`) to the database node context menu with target-database-aware schema/table forms, and fixes DataGrip import to target the selected or active-console source, name imported consoles `datagrip-*`, open them as tabs, and list already-imported consoles for re-import into another source. Bug reports and feedback are welcome.
+> **Arro Data `0.5.0`** adds built-in **automatic updates** on Windows and Linux: Arro Data checks GitHub Releases for `PabloSensei/arro-data` at startup and every 12 hours (and from `Help → Check for Updates…`), downloads `arro-data-<version>-windows-x86_64.zip` or `arro-data-<version>-linux-x86_64.tar.gz` with SHA-256 verification, replaces its files and restarts in place. This release also brings keyboard database management (`Shift+F6` / `Delete` on databases, schemas, tables, and indexes), an explicit **Run Script** button that runs all statements of a console or `.sql` file without the statement chooser, and the **SQL Consoles** panel listing every console of every source (open and closed) with `+ New Console` and `Import DataGrip…` actions. Bug reports and feedback are welcome.
 
 ## Why Arro Data
 
@@ -60,6 +60,7 @@
   - **Search Everywhere** on `Double Shift` groups tables, views, columns, schemas, and databases under **Database** in the **All** tab, next to files, classes, symbols, actions, and settings.
   - Expand schemas, tables, views, columns, primary keys, foreign keys, and indexes without locking up on large schemas; rename or drop indexes from the tree.
   - Source context menu actions **Connect**, **Disconnect**, **Refresh Schema**, **Copy Name**, and **Copy URL**, `F5` to refresh the schema, and a **Keyboard Shortcuts** window listing the keys of the Database tool, SQL console, and data grid.
+  - Manage databases, schemas, tables, and indexes from the keyboard: `Shift+F6` renames the selected object (`Rename Database…`, `Rename Schema…`, `Rename Table…`) and `Delete` opens `Drop Database…`, `Drop Schema…`, `Drop Table`/`Drop View`, or `Drop Index…` with SQL preview; schema and table actions run in the database of the selected node.
   - **Import DataGrip Consoles…** from the source context menu or from the startup notice (`Import…`): pick the found DataGrip consoles, choose the target source, and consoles already imported are not offered again.
   - Mark production sources with **Environment Color Tags** (`Red`, `Amber`, `Green`, `Blue`, `Purple`) and **Read-only Mode** — mutating statements (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `TRUNCATE`, `ALTER`) require explicit confirmation before running.
   - Portable **Export / Import Data Sources** JSON bundles (strictly excluding passwords) and secure credential storage via system keyring (plus `0600` local fallback vault on Linux environments without `secret-service`).
@@ -68,8 +69,9 @@
   - Schema-aware SQL completion for CTEs (`WITH`), foreign-key `JOIN ... ON` suggestions, `INSERT`/`UPDATE` columns, plus built-in dialect-aware **SQL Snippets**, live formatting (`Ctrl+Alt+L` with undo), parameterized prompts, **Explain Plan** tree view, and **Explain Analyze** with actual time, rows, and buffers for PostgreSQL/MySQL/MariaDB/H2.
   - **Go to Object** on the identifier under the caret of a console or `.sql` file (opens table data or quick documentation of a column), and **Generate JOIN Query** built from the incoming and outgoing foreign keys of a table.
   - DataGrip-style **`Ctrl+Enter` Statement Chooser**: when a console has nested subqueries/CTEs or multiple statements, pick whether to execute the inner subquery, the statement at caret, or all statements in the script.
+  - **Run Script** button in the SQL console toolbar and `.sql` file bar runs every statement in the script without the `StatementChooserModal`, respecting `Stop Run SQL Script at the first error`, the row limit, and the Read-Only guard; `Ctrl+Enter` remains for the statement at the caret or a selection.
   - Open, rename, duplicate, and switch between multiple consoles per source (`console`, `console 2`, …), **Local History…** snapshots of console text on every run with restore, plus a persistent **Saved Queries & Bookmarks** library with folders and instant search.
-  - The **SQL Consoles** tool window on the left stripe lists every open console of the window across sources, highlights the active one, and switches to a console on a click.
+  - The **SQL Consoles** tool window on the left stripe lists **all consoles of every source** (open and closed), highlights the active console, opens a closed console on click, and offers **`+ New Console`** and **`Import DataGrip…`** buttons.
   - Explicit **Connection → Database → Schema** selectors right on consoles and project `.sql` files, routing queries, transactions (`Auto-commit` / manual `Commit` & `Rollback`), and data tabs to the chosen server database.
 
 - **Bottom Results Dock, Analytics & Result Diff**
@@ -88,6 +90,9 @@
 
 - **Persistent Query History**
   - Searchable **Query History** modal (`Ctrl+Alt+H`) backed by disk storage with live query search, filters by source / starred / errors, full SQL preview, one-click `Paste to Console` or `Open in New Console`, and per-entry **Copy SQL** / **Delete Query**.
+
+- **Automatic Updates**
+  - Built-in in-place updater on Windows and Linux checks `PabloSensei/arro-data` GitHub Releases automatically and via `Help → Check for Updates…`, verifies the release archive's SHA-256, replaces the installed files and restarts; package-managed installs get a link to the release page. Automatic checks can be switched off in Settings, and macOS has no release archive and says so.
 
 - **Backup & Restore**
   - Integrated modal dialogs for `pg_dump`, `pg_restore`, `psql`, `mysqldump`, and `mysql` with auto-detection, live sanitized command preview (passwords passed strictly via environment variables), streaming logs, and cancellation.
