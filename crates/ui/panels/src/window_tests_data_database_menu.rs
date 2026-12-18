@@ -675,3 +675,136 @@ fn delete_on_an_index_opens_the_drop_index_window(cx: &mut TestAppContext) {
         "Escape sends nothing to the database"
     );
 }
+
+/// Waits until the console at `path` runs on `database` and its tab is open.
+fn wait_for_console(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Workspace>,
+    panel: &gpui::Entity<DatabasePanel>,
+    path: &std::path::Path,
+    database: &str,
+) {
+    wait_for_signal(cx, "the database of the console", |cx| {
+        draw(cx, window);
+        panel
+            .read_with(cx, |panel, _| panel.console_database_for_test(path))
+            .as_deref()
+            == Some(database)
+    });
+    let wanted = path.to_path_buf();
+    wait_for_signal(cx, "the console tab", move |cx| {
+        draw(cx, window);
+        window
+            .read_with(cx, |workspace, _| workspace.view_of(&wanted).is_some())
+            .unwrap_or(false)
+    });
+}
+
+/// The path of the second console of the source, the one a new console tab takes when
+/// the source already has the file of its console.
+fn second_console(cx: &TestAppContext, panel: &gpui::Entity<DatabasePanel>) -> std::path::PathBuf {
+    panel
+        .read_with(cx, |panel, _| panel.console_path(&SourceId::new(SOURCE)))
+        .expect("the source has a console")
+        .with_file_name("console-2.sql")
+}
+
+#[gpui::test]
+fn database_node_menu_offers_the_console_entries(cx: &mut TestAppContext) {
+    let (window, _panel) = tree(cx, "database-menu-console-entries");
+
+    right_click(cx, window, "database-database-analytics");
+    let labels = menu_labels(cx, window);
+    for label in ["New Query Console", "Open Console"] {
+        assert!(
+            labels.iter().any(|known| known == label),
+            "the menu of the database node has no {label}: {labels:?}"
+        );
+    }
+    let position = |label: &str| {
+        labels
+            .iter()
+            .position(|known| known == label)
+            .unwrap_or_default()
+    };
+    assert!(
+        position("New Query Console") < position("Open Console")
+            && position("Open Console") < position("New Schema…"),
+        "the console entries are out of order: {labels:?}"
+    );
+}
+
+#[gpui::test]
+fn new_query_console_from_database_node_menu_targets_the_database(cx: &mut TestAppContext) {
+    let (window, panel) = tree(cx, "database-menu-console-new");
+
+    right_click(cx, window, "database-database-analytics");
+    click_menu_path(cx, window, &["New Query Console"]);
+    draw(cx, window);
+    let console = second_console(cx, &panel);
+    wait_for_console(cx, window, &panel, &console, "analytics");
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.console_database_for_test(&console)),
+        Some("analytics".to_owned()),
+        "New Query Console runs on the database of the node"
+    );
+}
+
+#[gpui::test]
+fn open_console_from_database_node_menu_targets_the_database(cx: &mut TestAppContext) {
+    let (window, panel) = tree(cx, "database-menu-console-open");
+
+    right_click(cx, window, "database-database-analytics");
+    click_menu_path(cx, window, &["Open Console"]);
+    draw(cx, window);
+    let console = panel
+        .read_with(cx, |panel, _| panel.console_path(&SourceId::new(SOURCE)))
+        .expect("the source has a console");
+    wait_for_console(cx, window, &panel, &console, "analytics");
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.console_database_for_test(&console)),
+        Some("analytics".to_owned()),
+        "Open Console runs on the database of the node"
+    );
+}
+
+#[gpui::test]
+fn schema_node_menu_offers_the_console_entries_and_targets_the_database(cx: &mut TestAppContext) {
+    let (window, panel) = tree(cx, "database-menu-schema-console");
+    panel.update(cx, |panel, cx| {
+        panel.database_tables_for_test(SourceId::new(SOURCE), "analytics", vec![reports()], cx);
+    });
+    draw(cx, window);
+    click(cx, window, "database-database-analytics");
+    draw(cx, window);
+
+    right_click(cx, window, "database-schema-REPORTS");
+    let labels = menu_labels(cx, window);
+    for label in ["New Query Console", "Open Console"] {
+        assert!(
+            labels.iter().any(|known| known == label),
+            "the menu of the schema node has no {label}: {labels:?}"
+        );
+    }
+    let position = |label: &str| {
+        labels
+            .iter()
+            .position(|known| known == label)
+            .unwrap_or_default()
+    };
+    assert!(
+        position("New Query Console") < position("Open Console")
+            && position("Open Console") < position("New Table…"),
+        "the console entries are out of order: {labels:?}"
+    );
+
+    click_menu_path(cx, window, &["New Query Console"]);
+    draw(cx, window);
+    let console = second_console(cx, &panel);
+    wait_for_console(cx, window, &panel, &console, "analytics");
+    assert_eq!(
+        panel.read_with(cx, |panel, _| panel.console_database_for_test(&console)),
+        Some("analytics".to_owned()),
+        "a console from a schema node runs on the database of the schema"
+    );
+}

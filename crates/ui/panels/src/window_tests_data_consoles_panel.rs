@@ -16,14 +16,19 @@ use std::time::Duration;
 use database::{
     Column, ColumnKind, DriverKind, ResultSet, Source, SourceId, Table, TableKind, Value,
 };
+use ui_kit::Modifiers;
 use ui_kit::gpui;
-use ui_kit::gpui::{TestAppContext, VisualTestContext, WindowHandle};
+use ui_kit::gpui::{MouseButton, TestAppContext, VisualTestContext, WindowHandle};
 use workspace::{DATABASE_CONSOLES_TOOL, DATABASE_TOOL, Workspace};
 
+use crate::database_console_history::ConsoleHistoryModal;
 use crate::database_consoles::{ActiveDatabaseConsoles, DatabaseConsolesPanel};
 use crate::database_datagrip::DataGripImportModal;
-use crate::window_tests::{click, draw, open_path, press, sample_project};
+use crate::window_tests::{
+    active_path, bounds_of, click, draw, open_path, press, sample_project, type_text,
+};
 use crate::window_tests_data::{open_data_window, panel};
+use crate::window_tests_menus::click_menu_row;
 use crate::window_tests_run::wait_for;
 
 const SOURCE: &str = "owners";
@@ -111,6 +116,41 @@ fn settle(cx: &mut TestAppContext, window: WindowHandle<Workspace>) {
         std::thread::sleep(Duration::from_millis(20));
         draw(cx, window);
     }
+}
+
+/// The right button over a part of the panel, as its context menu opens.
+fn right_click(cx: &mut TestAppContext, window: WindowHandle<Workspace>, selector: &'static str) {
+    let position = bounds_of(cx, window, selector).center();
+    let mut visual = VisualTestContext::from_window(window.into(), cx);
+    visual.simulate_mouse_down(position, MouseButton::Right, Modifiers::default());
+    visual.simulate_mouse_up(position, MouseButton::Right, Modifiers::default());
+    cx.run_until_parked();
+    draw(cx, window);
+}
+
+/// The labels of the open menu, in order.
+fn menu_labels(cx: &TestAppContext, window: WindowHandle<Workspace>) -> Vec<String> {
+    window
+        .read_with(cx, |workspace, _| {
+            workspace
+                .menu_entries()
+                .unwrap_or_default()
+                .iter()
+                .map(|entry| entry.label.to_string())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn history_of(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Workspace>,
+) -> Option<gpui::Entity<ConsoleHistoryModal>> {
+    window
+        .read_with(cx, |workspace, _| workspace.overlay_view())
+        .ok()
+        .flatten()
+        .and_then(|view| view.downcast::<ConsoleHistoryModal>().ok())
 }
 
 #[gpui::test]
@@ -385,4 +425,254 @@ fn an_empty_consoles_panel_asks_for_a_source_when_creating_a_console(cx: &mut Te
         "New Console without a source tells the user to add one"
     );
     assert!(!state.join("database").join("console").exists());
+}
+
+/// T-2096: the filter of the SQL Consoles panel keeps the consoles whose name matches,
+/// ignoring case, shows the empty state when none does, and Escape clears it without
+/// closing the panel.
+#[gpui::test]
+fn the_consoles_panel_filters_by_name_and_escape_clears_the_filter(cx: &mut TestAppContext) {
+    let state = sample_project("data-window-consoles-filter");
+    let root = state.join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    let window = open_data_window(cx, state.clone(), root);
+    draw(cx, window);
+
+    let database = panel(cx);
+    database.update(cx, |panel, cx| {
+        panel.connect_for_test(
+            source(),
+            tables(),
+            rows(),
+            None,
+            Arc::new(AtomicBool::new(false)),
+            cx,
+        );
+    });
+    database
+        .read_with(cx, |panel, _| panel.console_path(&SourceId::new(SOURCE)))
+        .expect("the source has its first console");
+    database::new_console(&state, &SourceId::new(SOURCE)).unwrap();
+    database::new_console(&state, &SourceId::new(SOURCE)).unwrap();
+    draw(cx, window);
+
+    click(cx, window, "stripe-s-database-consoles");
+    draw(cx, window);
+    let panel_view = consoles(cx);
+    assert!(
+        shown(cx, window, "database-consoles-filter"),
+        "the panel has a filter field"
+    );
+    assert_eq!(
+        panel_view.read_with(cx, |view, cx| view.rows_for_test(cx)),
+        vec![
+            ("PetClinic".to_owned(), false, false),
+            ("PetClinic (console 2)".to_owned(), false, false),
+            ("PetClinic (console 3)".to_owned(), false, false),
+        ]
+    );
+
+    click(cx, window, "database-consoles-filter");
+    draw(cx, window);
+    type_text(cx, window, "CONSOLE 2");
+    draw(cx, window);
+    assert_eq!(
+        panel_view.read_with(cx, |view, _| view.filter_for_test().to_owned()),
+        "CONSOLE 2"
+    );
+    assert_eq!(
+        panel_view.read_with(cx, |view, cx| view.rows_for_test(cx)),
+        vec![("PetClinic (console 2)".to_owned(), false, false)],
+        "the filter keeps only the console whose name matches, ignoring case"
+    );
+    assert!(
+        shown(cx, window, "database-consoles-row-0"),
+        "the matching row stays on screen"
+    );
+    assert!(
+        !shown(cx, window, "database-consoles-row-1"),
+        "the rows that do not match are not drawn"
+    );
+
+    press(cx, window, "ctrl-a");
+    type_text(cx, window, "missing");
+    draw(cx, window);
+    assert!(
+        panel_view
+            .read_with(cx, |view, cx| view.rows_for_test(cx))
+            .is_empty(),
+        "no console matches a name that is not there"
+    );
+    assert!(
+        shown(cx, window, "database-consoles-empty"),
+        "the panel shows its empty state when no console matches"
+    );
+
+    press(cx, window, "escape");
+    draw(cx, window);
+    assert!(
+        shown(cx, window, "database-consoles-panel"),
+        "Escape clears the filter without closing the panel"
+    );
+    assert_eq!(
+        panel_view.read_with(cx, |view, _| view.filter_for_test().to_owned()),
+        "",
+        "Escape empties the filter field"
+    );
+    assert_eq!(
+        panel_view.read_with(cx, |view, cx| view.rows_for_test(cx)),
+        vec![
+            ("PetClinic".to_owned(), false, false),
+            ("PetClinic (console 2)".to_owned(), false, false),
+            ("PetClinic (console 3)".to_owned(), false, false),
+        ],
+        "clearing the filter lists every console again"
+    );
+}
+
+/// T-2096: the context menu of a console row opens, renames, duplicates and deletes the
+/// console and opens its Local History window; a right click opens the menu only.
+#[gpui::test]
+fn the_consoles_panel_row_menu_opens_renames_duplicates_deletes_and_shows_history(
+    cx: &mut TestAppContext,
+) {
+    let state = sample_project("data-window-consoles-menu");
+    let root = state.join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    let window = open_data_window(cx, state.clone(), root);
+    draw(cx, window);
+
+    let database = panel(cx);
+    database.update(cx, |panel, cx| {
+        panel.connect_for_test(
+            source(),
+            tables(),
+            rows(),
+            None,
+            Arc::new(AtomicBool::new(false)),
+            cx,
+        );
+    });
+    database
+        .read_with(cx, |panel, _| panel.console_path(&SourceId::new(SOURCE)))
+        .expect("the source has its first console");
+    let second = database::new_console(&state, &SourceId::new(SOURCE)).unwrap();
+    draw(cx, window);
+
+    click(cx, window, "stripe-s-database-consoles");
+    draw(cx, window);
+    let panel_view = consoles(cx);
+    let rows =
+        |cx: &mut TestAppContext| panel_view.read_with(cx, |view, cx| view.rows_for_test(cx));
+    assert_eq!(
+        rows(cx),
+        vec![
+            ("PetClinic".to_owned(), false, false),
+            ("PetClinic (console 2)".to_owned(), false, false),
+        ]
+    );
+    assert_eq!(active_path(cx, window), None);
+
+    right_click(cx, window, "database-consoles-row-1");
+    assert_eq!(
+        active_path(cx, window),
+        None,
+        "a right click opens the menu and does not open the console"
+    );
+    assert_eq!(
+        menu_labels(cx, window),
+        vec![
+            "Open",
+            "Rename Console…",
+            "Duplicate Console",
+            "Delete Console",
+            "",
+            "Local History…",
+        ],
+        "the row menu offers Open, Rename, Duplicate, Delete and Local History"
+    );
+
+    click_menu_row(cx, window, "Open");
+    wait_active(cx, window, &second);
+
+    right_click(cx, window, "database-consoles-row-1");
+    click_menu_row(cx, window, "Rename Console…");
+    wait_for(cx, "the Rename Console window", |cx| {
+        draw(cx, window);
+        shown(cx, window, "database-rename-console")
+    });
+    press(cx, window, "ctrl-a");
+    type_text(cx, window, "orders");
+    press(cx, window, "enter");
+    let renamed = state
+        .join("database")
+        .join("console")
+        .join(SOURCE)
+        .join("orders.sql");
+    wait_for(cx, "the renamed console row", |cx| {
+        draw(cx, window);
+        rows(cx)
+            .iter()
+            .any(|(title, _, _)| title == "PetClinic (orders)")
+    });
+    assert!(renamed.is_file(), "the console file takes the new name");
+    assert!(!second.exists(), "the file of the old name is gone");
+    wait_for(cx, "the tab of the renamed console", |cx| {
+        draw(cx, window);
+        active_path(cx, window).as_deref() == Some(renamed.as_path())
+    });
+
+    right_click(cx, window, "database-consoles-row-0");
+    click_menu_row(cx, window, "Duplicate Console");
+    let copy = state
+        .join("database")
+        .join("console")
+        .join(SOURCE)
+        .join("console-2.sql");
+    wait_for(cx, "the duplicated console row", |cx| {
+        draw(cx, window);
+        rows(cx).len() == 3
+    });
+    assert!(copy.is_file(), "the copy is a console file of the source");
+    let titles: Vec<String> = rows(cx).into_iter().map(|(title, _, _)| title).collect();
+    assert_eq!(
+        titles,
+        vec![
+            "PetClinic".to_owned(),
+            "PetClinic (console 2)".to_owned(),
+            "PetClinic (orders)".to_owned(),
+        ],
+        "the copy is a new row of the list"
+    );
+    wait_for(cx, "the tab of the duplicated console", |cx| {
+        draw(cx, window);
+        active_path(cx, window).as_deref() == Some(copy.as_path())
+    });
+
+    right_click(cx, window, "database-consoles-row-1");
+    click_menu_row(cx, window, "Delete Console");
+    wait_for(cx, "the deleted console row", |cx| {
+        draw(cx, window);
+        !copy.exists()
+            && rows(cx)
+                .iter()
+                .all(|(title, _, _)| title != "PetClinic (console 2)")
+    });
+    assert!(renamed.is_file(), "the other console of the source stays");
+
+    right_click(cx, window, "database-consoles-row-1");
+    click_menu_row(cx, window, "Local History…");
+    wait_for(cx, "the Console Local History window", |cx| {
+        draw(cx, window);
+        shown(cx, window, "database-console-history")
+    });
+    assert!(
+        history_of(cx, window).is_some(),
+        "Local History opens the console history window"
+    );
+    press(cx, window, "escape");
+    wait_for(cx, "the closed history window", |cx| {
+        draw(cx, window);
+        history_of(cx, window).is_none()
+    });
 }

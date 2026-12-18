@@ -7997,6 +7997,43 @@ impl DatabasePanel {
         self.new_console_tab(source, None, None, window, cx);
     }
 
+    /// Opens the Rename Console window for a console of the SQL Consoles list.
+    pub(crate) fn rename_console_from_list(
+        &mut self,
+        source: SourceId,
+        path: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_rename_console(source, path, cx);
+    }
+
+    /// Duplicates a console of the SQL Consoles list and opens the copy in a tab.
+    pub(crate) fn duplicate_console_from_list(
+        &mut self,
+        source: SourceId,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.duplicate_console(source, path, window, cx);
+    }
+
+    /// Deletes a console of the SQL Consoles list.
+    pub(crate) fn delete_console_from_list(
+        &mut self,
+        source: SourceId,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.delete_console(source, path, window, cx);
+    }
+
+    /// Opens the Local History window of a console of the SQL Consoles list.
+    pub(crate) fn console_history_from_list(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.show_console_history(path, cx);
+    }
+
     /// Opens the console files of an import in tabs of the window.
     pub(crate) fn open_imported_consoles(
         &mut self,
@@ -10565,8 +10602,9 @@ impl DatabasePanel {
         Some((source, database, table, index))
     }
 
-    /// The menu of a schema node: its rename and its drop, each with the statement the form
-    /// previews before anything runs, and the diagram and the compare of its tables.
+    /// The menu of a schema node: a query console on its database, its rename and its drop,
+    /// each with the statement the form previews before anything runs, and the diagram and
+    /// the compare of its tables.
     fn schema_node_menu(
         &mut self,
         source: SourceId,
@@ -10579,6 +10617,12 @@ impl DatabasePanel {
             return;
         }
         let panel = cx.entity();
+        let new_console = panel.clone();
+        let new_console_source = source.clone();
+        let new_console_database = database.clone();
+        let open_console = panel.clone();
+        let open_console_source = source.clone();
+        let open_console_database = database.clone();
         let rename = panel.clone();
         let rename_source = source.clone();
         let rename_database = database.clone();
@@ -10610,6 +10654,28 @@ impl DatabasePanel {
         let compare_source = source.clone();
         let compare_database = database;
         let entries = vec![
+            MenuEntry::new("New Query Console", move |window, cx| {
+                new_console.update(cx, |panel, cx| {
+                    panel.new_console_tab(
+                        new_console_source.clone(),
+                        new_console_database.clone(),
+                        None,
+                        window,
+                        cx,
+                    )
+                });
+            }),
+            MenuEntry::new("Open Console", move |window, cx| {
+                open_console.update(cx, |panel, cx| {
+                    panel.open_or_create_console_in(
+                        open_console_source.clone(),
+                        open_console_database.clone(),
+                        window,
+                        cx,
+                    )
+                });
+            }),
+            MenuEntry::separator(),
             MenuEntry::new("New Table…", move |_window, cx| {
                 create.update(cx, |panel, cx| {
                     let dialect = panel.dialect_of(&create_source);
@@ -10731,8 +10797,8 @@ impl DatabasePanel {
         });
     }
 
-    /// The menu of a database node: a new schema in it, its rename and its drop, the diagram
-    /// of all its tables and the compare of its schema.
+    /// The menu of a database node: a query console on it, a new schema in it, its rename and
+    /// its drop, the diagram of all its tables and the compare of its schema.
     fn database_node_menu(
         &mut self,
         source: SourceId,
@@ -10743,6 +10809,12 @@ impl DatabasePanel {
         let create_schema = cx.entity();
         let create_source = source.clone();
         let create_database = database.clone();
+        let new_console = cx.entity();
+        let new_console_source = source.clone();
+        let new_console_database = database.clone();
+        let open_console = cx.entity();
+        let open_console_source = source.clone();
+        let open_console_database = database.clone();
         let rename = cx.entity();
         let rename_source = source.clone();
         let rename_database = database.clone();
@@ -10756,6 +10828,28 @@ impl DatabasePanel {
         let compare_source = source;
         let compare_database = database;
         let entries = vec![
+            MenuEntry::new("New Query Console", move |window, cx| {
+                new_console.update(cx, |panel, cx| {
+                    panel.new_console_tab(
+                        new_console_source.clone(),
+                        Some(new_console_database.clone()),
+                        None,
+                        window,
+                        cx,
+                    )
+                });
+            }),
+            MenuEntry::new("Open Console", move |window, cx| {
+                open_console.update(cx, |panel, cx| {
+                    panel.open_or_create_console_in(
+                        open_console_source.clone(),
+                        Some(open_console_database.clone()),
+                        window,
+                        cx,
+                    )
+                });
+            }),
+            MenuEntry::separator(),
             MenuEntry::new("New Schema…", move |_, cx| {
                 create_schema.update(cx, |panel, cx| {
                     panel.open_manage(
@@ -11574,6 +11668,44 @@ impl DatabasePanel {
         rows
     }
 
+    /// The result tabs of a console that Clear Results removes: the finished statements of
+    /// the source and database, leaving the ones still running or counting.
+    fn clearable_results(&self, source: &SourceId, database: Option<&str>) -> Vec<u64> {
+        let database = self.database_target(source, database);
+        self.results
+            .iter()
+            .filter(|tab| {
+                &tab.source == source && tab.database == database && !tab.running() && !tab.counting
+            })
+            .map(|tab| tab.id)
+            .collect()
+    }
+
+    /// Removes the result tabs of the console of a source and database, as Clear Results of
+    /// its toolbar does. A statement still running or counting keeps its tab, so its answer
+    /// still finds it.
+    pub(crate) fn clear_results(
+        &mut self,
+        source: SourceId,
+        database: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let removed = self.clearable_results(&source, database);
+        if removed.is_empty() {
+            return;
+        }
+        let active_removed = self.active_result.is_some_and(|id| removed.contains(&id));
+        self.results.retain(|tab| !removed.contains(&tab.id));
+        self.tabs_by_query.retain(|_, tab| !removed.contains(tab));
+        if active_removed {
+            self.active_result = self.results.last().map(|tab| tab.id);
+            self.sort = None;
+            self.selected_cell = None;
+            self.hidden_result_columns.clear();
+        }
+        cx.notify();
+    }
+
     /// The statements of the console as tabs: the one the grid shows is under the caret.
     fn result_tabs(&mut self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
         let mut strip = div()
@@ -11963,6 +12095,28 @@ impl DatabasePanel {
                     .on_click(cx.listener(|this, _, window, cx| this.compare_results(window, cx)))
             } else {
                 compare.opacity(0.4)
+            });
+            // Clear Results removes the finished result tabs of the console of the source
+            // and the database picked in its toolbar.
+            let clear_id = id.clone();
+            let clear_database = console_database.clone();
+            let has_results = !self
+                .clearable_results(source, console_database.as_deref())
+                .is_empty();
+            let clear = icon_button(
+                "database-result-clear",
+                "general/clear",
+                "Clear Results",
+                None,
+                theme,
+            )
+            .debug_selector(|| "database-result-clear".to_owned());
+            bar = bar.child(if has_results {
+                clear.on_click(cx.listener(move |this, _, _, cx| {
+                    this.clear_results(clear_id.clone(), clear_database.as_deref(), cx);
+                }))
+            } else {
+                clear.opacity(0.4)
             });
             // The rows a statement reads at a time, beside the grid it fills: the default
             // of the settings, a smaller page, or every row of the answer.

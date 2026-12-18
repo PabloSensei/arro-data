@@ -50,6 +50,7 @@ pub struct DatabaseConsolesPanel {
     state_dir: PathBuf,
     focus: FocusHandle,
     scroll: ScrollHandle,
+    filter: TextField,
     _workspace: Option<Subscription>,
     _database: Subscription,
 }
@@ -74,6 +75,7 @@ impl DatabaseConsolesPanel {
                 state_dir,
                 focus: cx.focus_handle(),
                 scroll: ScrollHandle::new(),
+                filter: TextField::default(),
                 _workspace: workspace_subscription,
                 _database: database_subscription,
             }
@@ -85,7 +87,7 @@ impl DatabaseConsolesPanel {
     }
 
     /// Every console file of every source, with the open ones and the active tab marked.
-    pub(crate) fn entries(&self, cx: &App) -> Vec<ConsoleEntry> {
+    fn all_entries(&self, cx: &App) -> Vec<ConsoleEntry> {
         let database = self.database.read(cx);
         let consoles = database::list_all_consoles(&self.state_dir, &database.sources());
         let (open_tabs, active_path) = match self.workspace.upgrade() {
@@ -122,6 +124,33 @@ impl DatabaseConsolesPanel {
         entries
     }
 
+    /// Every console file of every source that the filter keeps, with the open ones and
+    /// the active tab marked.
+    #[cfg(test)]
+    pub(crate) fn entries(&self, cx: &App) -> Vec<ConsoleEntry> {
+        let entries = self.all_entries(cx);
+        Self::filter_entries(entries, &self.filter.text)
+    }
+
+    /// The entries whose title or file name contains the filter text, ignoring case.
+    fn filter_entries(entries: Vec<ConsoleEntry>, query: &str) -> Vec<ConsoleEntry> {
+        let needle = query.trim().to_lowercase();
+        if needle.is_empty() {
+            return entries;
+        }
+        entries
+            .into_iter()
+            .filter(|entry| {
+                entry.title.to_lowercase().contains(&needle)
+                    || entry
+                        .path
+                        .file_stem()
+                        .and_then(|stem| stem.to_str())
+                        .is_some_and(|stem| stem.to_lowercase().contains(&needle))
+            })
+            .collect()
+    }
+
     /// The rows as tests check them: the title of each console, whether it is open and
     /// whether it is the active tab.
     #[cfg(test)]
@@ -139,6 +168,29 @@ impl DatabaseConsolesPanel {
             .into_iter()
             .find(|entry| entry.active)
             .map(|entry| entry.title)
+    }
+
+    /// The text of the filter field, as tests check typing and Escape.
+    #[cfg(test)]
+    pub(crate) fn filter_for_test(&self) -> &str {
+        &self.filter.text
+    }
+
+    fn clear_filter(&mut self, cx: &mut Context<Self>) {
+        self.filter = TextField::default();
+        cx.notify();
+    }
+
+    fn key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) {
+        if event.keystroke.key == "escape" && !self.filter.text.is_empty() {
+            self.clear_filter(cx);
+            cx.stop_propagation();
+            return;
+        }
+        if self.filter.key_with_clipboard(event, false, cx) {
+            cx.stop_propagation();
+            cx.notify();
+        }
     }
 
     fn open_entry(
@@ -172,13 +224,95 @@ impl DatabaseConsolesPanel {
             .update(cx, |panel, cx| panel.show_datagrip_import(window, cx));
         cx.notify();
     }
+
+    /// The menu of a console row: opens, renames, duplicates or deletes the console, or
+    /// shows its Local History.
+    fn show_row_menu(
+        &mut self,
+        source: SourceId,
+        path: PathBuf,
+        open: bool,
+        position: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let panel = cx.weak_entity();
+        let open_panel = panel.clone();
+        let open_source = source.clone();
+        let open_path = path.clone();
+        let database = self.database.clone();
+
+        let rename_panel = database.clone();
+        let rename_source = source.clone();
+        let rename_path = path.clone();
+        let duplicate_panel = database.clone();
+        let duplicate_source = source.clone();
+        let duplicate_path = path.clone();
+        let delete_panel = database.clone();
+        let delete_source = source;
+        let delete_path = path.clone();
+        let history_panel = database;
+        let history_path = path;
+
+        let entries = vec![
+            MenuEntry::new("Open", move |window, cx| {
+                let _ = open_panel.update(cx, |panel, cx| {
+                    panel.open_entry(open_source.clone(), open_path.clone(), open, window, cx)
+                });
+            }),
+            MenuEntry::new("Rename Console…", move |_, cx| {
+                rename_panel.update(cx, |panel, cx| {
+                    panel.rename_console_from_list(rename_source.clone(), rename_path.clone(), cx)
+                });
+            }),
+            MenuEntry::new("Duplicate Console", move |window, cx| {
+                duplicate_panel.update(cx, |panel, cx| {
+                    panel.duplicate_console_from_list(
+                        duplicate_source.clone(),
+                        duplicate_path.clone(),
+                        window,
+                        cx,
+                    )
+                });
+            }),
+            MenuEntry::new("Delete Console", move |window, cx| {
+                delete_panel.update(cx, |panel, cx| {
+                    panel.delete_console_from_list(
+                        delete_source.clone(),
+                        delete_path.clone(),
+                        window,
+                        cx,
+                    )
+                });
+            }),
+            MenuEntry::separator(),
+            MenuEntry::new("Local History…", move |_, cx| {
+                history_panel.update(cx, |panel, cx| {
+                    panel.console_history_from_list(history_path.clone(), cx)
+                });
+            }),
+        ];
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        workspace.update(cx, |workspace, cx| {
+            workspace.show_menu(position, entries, cx)
+        });
+    }
 }
 
 impl Render for DatabaseConsolesPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = *cx.global::<Theme>();
-        let entries = self.entries(cx);
+        let all = self.all_entries(cx);
+        let total = all.len();
+        let entries = Self::filter_entries(all, &self.filter.text);
         let count = entries.len();
+        let filtering = !self.filter.text.trim().is_empty();
+        let count_label = if filtering {
+            format!("{count} / {total}")
+        } else {
+            format!("{count}")
+        };
         let workspace = self.workspace.clone();
         let hide = {
             let workspace = workspace.clone();
@@ -203,7 +337,7 @@ impl Render for DatabaseConsolesPanel {
                     div()
                         .text_color(theme.text_secondary)
                         .text_size(px(TEXT_SMALL))
-                        .child(format!("{count}")),
+                        .child(count_label),
                 ),
             div(),
             GROUP,
@@ -233,7 +367,58 @@ impl Render for DatabaseConsolesPanel {
             .text_size(px(UI_SIZE))
             .child(new_console)
             .child(import);
+        let filter = div()
+            .id("database-consoles-filter")
+            .debug_selector(|| "database-consoles-filter".to_owned())
+            .flex()
+            .items_center()
+            .flex_none()
+            .h(px(CONTROL_HEIGHT))
+            .mx(px(SPACE_S))
+            .mb(px(SPACE_S))
+            .px(px(SPACE_M))
+            .rounded(px(CONTROL_RADIUS))
+            .border_1()
+            .border_color(theme.border)
+            .text_color(theme.text)
+            .cursor_text()
+            .children(text_field_children_named(
+                FieldMouse::new(cx, |this| Some(&mut this.filter)),
+                "database-consoles-filter",
+                &self.filter,
+                theme.text,
+                theme.text,
+                theme.selection,
+                theme.caret,
+                16.,
+                true,
+            ))
+            .when(self.filter.text.is_empty(), |this| {
+                this.child(
+                    div()
+                        .text_color(theme.text_secondary)
+                        .child("Filter consoles"),
+                )
+            })
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    window.focus(&this.focus, cx);
+                    cx.notify();
+                }),
+            );
         let body: AnyElement = if entries.is_empty() {
+            let (title, hint) = if filtering && total > 0 {
+                (
+                    "No matching consoles",
+                    "Clear the filter or type another name.",
+                )
+            } else {
+                (
+                    "No consoles",
+                    "Create a console with + New Console or from the Database tool.",
+                )
+            };
             div()
                 .id("database-consoles-empty")
                 .debug_selector(|| "database-consoles-empty".to_owned())
@@ -245,12 +430,12 @@ impl Render for DatabaseConsolesPanel {
                 .gap(px(SPACE_S))
                 .px(px(SPACE_L))
                 .text_color(theme.text_secondary)
-                .child("No consoles")
+                .child(title)
                 .child(
                     div()
                         .text_size(px(TEXT_SMALL))
                         .text_color(theme.text_muted)
-                        .child("Create a console with + New Console or from the Database tool."),
+                        .child(hint),
                 )
                 .into_any_element()
         } else {
@@ -271,6 +456,9 @@ impl Render for DatabaseConsolesPanel {
                 };
                 let source = entry.source;
                 let path = entry.path;
+                let title = entry.title;
+                let click_source = source.clone();
+                let click_path = path.clone();
                 let icon = if open {
                     "general/logs"
                 } else {
@@ -295,10 +483,22 @@ impl Render for DatabaseConsolesPanel {
                     })
                     .hover(move |style| style.bg(hover))
                     .child(icon_sized(icon, TEXT_SMALL, &theme))
-                    .child(div().min_w_0().truncate().child(entry.title))
+                    .child(div().min_w_0().truncate().child(title))
                     .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.open_entry(source.clone(), path.clone(), open, window, cx)
-                    }));
+                        this.open_entry(click_source.clone(), click_path.clone(), open, window, cx)
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                            this.show_row_menu(
+                                source.clone(),
+                                path.clone(),
+                                open,
+                                event.position,
+                                cx,
+                            )
+                        }),
+                    );
                 let row = if open && !active {
                     row.child(div().flex_1().flex().justify_end().child(icon_sized(
                         "general/check",
@@ -336,12 +536,21 @@ impl Render for DatabaseConsolesPanel {
             .debug_selector(|| "database-consoles-panel".to_owned())
             .key_context("SQLConsolesPanel ToolWindow")
             .track_focus(&self.focus)
+            .on_key_down(cx.listener(|this, event, _window, cx| this.key(event, cx)))
+            .on_action(cx.listener(|this, _: &workspace::Dismiss, _, cx| {
+                let closed = !this.filter.text.is_empty();
+                if closed {
+                    this.clear_filter(cx);
+                }
+                workspace::forward_dismiss(closed, cx);
+            }))
             .group(GROUP)
             .flex()
             .flex_col()
             .h_full()
             .child(header)
             .child(toolbar)
+            .child(filter)
             .child(body)
     }
 }
