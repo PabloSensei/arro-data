@@ -42,7 +42,7 @@
 </p>
 
 > [!NOTE]
-> **Arro Data `0.6.0`** makes SQL consoles quicker to reach and manage: the database and schema context menus now offer **New Query Console** and **Open Console** targeted at the selected database, the **SQL Consoles** tool window gains a filter field and a row context menu (**Open**, **Rename Console…**, **Duplicate Console**, **Delete Console**, **Local History…**), and the SQL console toolbar gets a **Clear Results** button that removes finished result tabs of the selected source and database without touching running queries or other sources. Bug reports and feedback are welcome.
+> **Arro Data `0.6.1`** caches source schemas on disk and refreshes them silently in the background: expanding a connection shows its last known tables immediately instead of reloading them, and **Refresh Schema** / `F5` swaps in the new tables only when the whole schema has been read. Query console actions, the **SQL Consoles** filter and context menu, and **Clear Results** from 0.6.0 remain included. Bug reports and feedback are welcome.
 
 ## Why Arro Data
 
@@ -57,6 +57,7 @@
 - **Database Explorer & Safety**
   - Browse multiple connections and all accessible databases on a server with automatic background list refresh, or jump directly to any table, view, or column across all sources with **Go to Object** fuzzy search.
   - Type over the focused tree to filter it with smart matching (fuzzy, token, and camelCase aware, so `test_table` finds `TEST_DATA_BASE_TABLE`); the best match is listed first and highlighted, `Enter` opens it, and `Escape` lists the whole tree again.
+  - Source schemas are cached per connection in the state folder: expanding a connection shows its last known tables immediately while a fresh schema is read in the background, and **Refresh Schema** (`F5`) keeps the current tables on screen until the new reading is complete.
   - **Search Everywhere** on `Double Shift` groups tables, views, columns, schemas, and databases under **Database** in the **All** tab, next to files, classes, symbols, actions, and settings.
   - Expand schemas, tables, views, columns, primary keys, foreign keys, and indexes without locking up on large schemas; rename or drop indexes from the tree.
   - Source context menu actions **Connect**, **Disconnect**, **Refresh Schema**, **Copy Name**, and **Copy URL**, `F5` to refresh the schema, and a **Keyboard Shortcuts** window listing the keys of the Database tool, SQL console, and data grid.

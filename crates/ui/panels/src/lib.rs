@@ -3032,3 +3032,6 @@ mod window_tests_data_run_script;
 
 #[cfg(all(test, windows))]
 mod window_tests_data_clear_results;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_schema_cache;

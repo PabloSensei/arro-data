@@ -29,6 +29,7 @@ mod quick_doc;
 mod references;
 mod routine;
 mod schema;
+mod schema_cache;
 mod session;
 mod snippets;
 mod sources;
@@ -90,6 +91,10 @@ pub use routine::{RoutineKind, create_routine_statement};
 pub use schema::{
     Column, ColumnKind, ForeignKey, Index, ResultSet, Schema, Table, TableKind, default_schema,
     is_system_schema,
+};
+pub use schema_cache::{
+    SourceSchemaCache, forget_schema_cache, load_schema_cache, load_schema_caches,
+    save_schema_cache, schema_cache_path,
 };
 pub use session::{Launch, Session, explain_output};
 pub use sources::{

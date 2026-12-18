@@ -1116,6 +1116,9 @@ pub struct DatabasePanel {
     database_schema_ids: HashMap<(SourceId, String), u64>,
     /// The schema read through such a helper, by source and database.
     database_tables: HashMap<(SourceId, String), Vec<Table>>,
+    /// The tables that a reading of the schema of another database has read so far. They
+    /// replace `database_tables` when the reading ends, so the shown tables stay whole.
+    database_schema_staged: HashMap<(SourceId, String), Vec<Table>>,
     database_loading: HashSet<(SourceId, String)>,
     database_errors: HashMap<(SourceId, String), String>,
     expanded: HashSet<(SourceId, String, String)>,
@@ -1321,6 +1324,7 @@ impl DatabasePanel {
                 database_connect_ids: HashMap::new(),
                 database_schema_ids: HashMap::new(),
                 database_tables: HashMap::new(),
+                database_schema_staged: HashMap::new(),
                 database_loading: HashSet::new(),
                 database_errors: HashMap::new(),
                 expanded: HashSet::new(),
@@ -2752,6 +2756,19 @@ impl DatabasePanel {
         self.event(source, event, cx);
     }
 
+    /// Starts a background reading of the schema of a source that keeps the shown tables
+    /// until the answer arrives, as the window asks it, for the window tests.
+    #[cfg(test)]
+    pub(crate) fn begin_schema_refresh_for_test(
+        &mut self,
+        source: &SourceId,
+        cx: &mut Context<Self>,
+    ) {
+        self.schema_staged.insert(source.clone(), Vec::new());
+        self.schema_loading.insert(source.clone());
+        cx.notify();
+    }
+
     /// Starts an attempt to connect a source that the helper answers with `id`, and a reading
     /// of its schema that waits for the attempt, as the window asks it, for the window tests.
     #[cfg(test)]
@@ -2912,17 +2929,22 @@ impl DatabasePanel {
 
     fn load_sources(&mut self, cx: &mut Context<Self>) {
         let directory = self.state_dir.clone();
-        let job = cx
-            .background_executor()
-            .spawn(async move { SourceStore::load(&directory) });
+        let job = cx.background_executor().spawn(async move {
+            let store = SourceStore::load(&directory);
+            let caches = database::load_schema_caches(&directory, &store.sources);
+            (store, caches)
+        });
         cx.spawn(async move |this, cx| {
-            let store = job.await;
+            let (store, caches) = job.await;
             this.update(cx, |this, cx| {
                 // A window test hands its source to a scripted connection before the file
                 // of the project arrives; the file then has nothing to say about it.
                 this.tree_width = this.tree_width.or(store.tree_width);
                 if this.scripted.is_none() {
                     this.sources = store.sources;
+                    for (id, cache) in caches {
+                        this.apply_schema_cache(&id, cache, cx);
+                    }
                 }
                 if this.selected.is_none() {
                     this.selected = this.sources.first().map(|source| source.id.clone());
@@ -2931,6 +2953,84 @@ impl DatabasePanel {
                 cx.notify();
             })
             .ok();
+        })
+        .detach();
+    }
+
+    /// Puts a cached schema into the tree without marking it read: the list shows at once,
+    /// and the source reads it again in the background when it is opened or connected.
+    fn apply_schema_cache(
+        &mut self,
+        source: &SourceId,
+        cache: database::SourceSchemaCache,
+        cx: &mut Context<Self>,
+    ) {
+        if self.scripted.is_some() || !self.sources.iter().any(|known| &known.id == source) {
+            return;
+        }
+        if self.tables.get(source).is_none_or(Vec::is_empty) {
+            self.tables.insert(source.clone(), cache.tables);
+        }
+        if !cache.databases.is_empty() && !self.server_databases.contains_key(source) {
+            self.server_databases
+                .insert(source.clone(), cache.databases);
+        }
+        if let Some(schema) = cache.current_schema
+            && !self.current_schemas.contains_key(source)
+        {
+            self.current_schemas.insert(source.clone(), schema);
+        }
+        for (database, tables) in cache.database_tables {
+            let key = (source.clone(), database);
+            if self.database_tables.get(&key).is_none_or(Vec::is_empty) {
+                self.database_tables.insert(key, tables);
+            }
+        }
+        self.sync_schema(source, cx);
+        cx.notify();
+    }
+
+    /// The schema of a source as the cache keeps it on disk, or `None` when the source is gone.
+    fn schema_cache_snapshot(&self, source: &SourceId) -> Option<database::SourceSchemaCache> {
+        let known = self.sources.iter().find(|known| &known.id == source)?;
+        Some(database::SourceSchemaCache {
+            url: known.url.clone(),
+            kind: known.kind,
+            tables: self.tables.get(source).cloned().unwrap_or_default(),
+            databases: self
+                .server_databases
+                .get(source)
+                .cloned()
+                .unwrap_or_default(),
+            current_schema: self.current_schemas.get(source).cloned(),
+            database_tables: self
+                .database_tables
+                .iter()
+                .filter(|((known, _), _)| known == source)
+                .map(|((_, database), tables)| (database.clone(), tables.clone()))
+                .collect(),
+        })
+    }
+
+    /// Writes the schema of a source to the state folder in the background.
+    fn save_schema_cache(&self, source: &SourceId, cx: &mut Context<Self>) {
+        let Some(known) = self
+            .sources
+            .iter()
+            .find(|known| &known.id == source)
+            .cloned()
+        else {
+            return;
+        };
+        let Some(cache) = self.schema_cache_snapshot(source) else {
+            return;
+        };
+        let directory = self.state_dir.clone();
+        let job = cx.background_executor().spawn(async move {
+            let _ = database::save_schema_cache(&directory, &known, &cache);
+        });
+        cx.spawn(async move |_, _| {
+            let _ = job.await;
         })
         .detach();
     }
@@ -3308,6 +3408,7 @@ impl DatabasePanel {
         for key in gone_databases {
             if self.database_sessions.remove(&key).is_some() {
                 self.database_loading.remove(&key);
+                self.database_schema_staged.remove(&key);
                 self.database_connect_ids.remove(&key);
                 self.database_schema_ids.remove(&key);
                 self.database_errors
@@ -3568,6 +3669,7 @@ impl DatabasePanel {
                     }
                 }
                 self.sync_schema(&source, cx);
+                self.save_schema_cache(&source, cx);
                 if truncated || partial {
                     self.status = Some(if truncated {
                         "The schema is longer than the window reads.".to_owned()
@@ -4095,9 +4197,11 @@ impl DatabasePanel {
             });
         if let Some((tables, databases)) = scripted {
             self.schema_loaded.insert(source.clone());
+            let mut fresh = false;
             if let Some(tables) = tables {
                 self.tables.insert(source.clone(), tables);
                 self.sync_schema(&source, cx);
+                fresh = true;
             }
             if let Some(databases) = databases {
                 if databases.is_empty() {
@@ -4105,6 +4209,10 @@ impl DatabasePanel {
                 } else {
                     self.server_databases.insert(source.clone(), databases);
                 }
+                fresh = true;
+            }
+            if fresh {
+                self.save_schema_cache(&source, cx);
             }
             cx.notify();
             return;
@@ -4119,9 +4227,9 @@ impl DatabasePanel {
             && session.send(Command::Schema { id }).is_ok()
         {
             self.schema_loading.insert(source.clone());
-            self.tables.insert(source.clone(), Vec::new());
-            // The tree is being read again: the console completes nothing until the
-            // new schema arrives, so it never offers a table that is gone.
+            // The reading fills its own buffer: the tree keeps the old or cached tables
+            // until the new schema is whole.
+            self.schema_staged.insert(source.clone(), Vec::new());
             self.sync_schema(&source, cx);
         }
         cx.notify();
@@ -4177,7 +4285,10 @@ impl DatabasePanel {
                 cx.notify();
             }
             Event::Schema { schema, .. } => {
-                let tables = self.database_tables.entry(key.clone()).or_default();
+                let tables = match self.database_schema_staged.get_mut(&key) {
+                    Some(staged) => staged,
+                    None => self.database_tables.entry(key.clone()).or_default(),
+                };
                 for table in schema.tables {
                     if !tables
                         .iter()
@@ -4191,6 +4302,9 @@ impl DatabasePanel {
             Event::SchemaDone { databases, .. } => {
                 self.database_loading.remove(&key);
                 self.database_schema_ids.remove(&key);
+                if let Some(staged) = self.database_schema_staged.remove(&key) {
+                    self.database_tables.insert(key.clone(), staged);
+                }
                 // The list of the databases of the server is the same through any of its
                 // databases: a reading of one of them refreshes it as well.
                 if databases.is_empty() {
@@ -4199,6 +4313,7 @@ impl DatabasePanel {
                     self.server_databases.insert(source.clone(), databases);
                 }
                 self.sync_schema(&source, cx);
+                self.save_schema_cache(&source, cx);
                 self.refresh_sql_bars(cx);
                 cx.notify();
             }
@@ -4208,6 +4323,7 @@ impl DatabasePanel {
                     || self.database_loading.contains(&key);
                 if connecting {
                     self.database_loading.remove(&key);
+                    self.database_schema_staged.remove(&key);
                     self.database_sessions.remove(&key);
                     self.database_errors.insert(key.clone(), message.clone());
                     // The statements and the reads that waited for the connection cannot
@@ -4247,6 +4363,7 @@ impl DatabasePanel {
                     .unwrap_or_else(|| "The helper of the database has ended.".into());
                 self.database_sessions.remove(&key);
                 self.database_loading.remove(&key);
+                self.database_schema_staged.remove(&key);
                 self.database_connect_ids.remove(&key);
                 self.database_schema_ids.remove(&key);
                 self.database_errors.insert(key.clone(), reason);
@@ -4326,6 +4443,7 @@ impl DatabasePanel {
         self.database_connect_ids.insert(key.clone(), connect_id);
         self.database_schema_ids.insert(key.clone(), schema_id);
         self.database_loading.insert(key.clone());
+        self.database_schema_staged.insert(key.clone(), Vec::new());
         self.database_errors.remove(&key);
         let job = cx.background_executor().spawn(async move {
             let launch = support.helper(&jars)?;
@@ -4355,6 +4473,7 @@ impl DatabasePanel {
                     }
                     Err(error) => {
                         this.database_loading.remove(&callback_key);
+                        this.database_schema_staged.remove(&callback_key);
                         this.database_connect_ids.remove(&callback_key);
                         this.database_schema_ids.remove(&callback_key);
                         this.database_errors.insert(callback_key, error);
@@ -4384,7 +4503,11 @@ impl DatabasePanel {
         self.selected = Some(source.clone());
         self.sort = None;
         self.selected_cell = None;
-        if !self.tables.contains_key(&source) && self.sessions.contains_key(&source) {
+        if self.sessions.contains_key(&source)
+            && !self.schema_loaded.contains(&source)
+            && !self.schema_loading.contains(&source)
+            && !self.schema_staged.contains_key(&source)
+        {
             self.request_schema(source, cx);
         }
         cx.notify();
@@ -4811,6 +4934,7 @@ impl DatabasePanel {
         self.connect_refused.remove(&source);
         self.expanded.retain(|(known, _, _)| known != &source);
         self.passwords.remove(&source);
+        database::forget_schema_cache(&self.state_dir, &source);
         // The safety of a removed connection goes with it, so a source added under the same
         // id later starts without the flag and the color of the old one.
         self.safety_store.remove(&source);
@@ -4844,6 +4968,8 @@ impl DatabasePanel {
         self.database_schema_ids
             .retain(|(known, _), _| known != source);
         self.database_tables.retain(|(known, _), _| known != source);
+        self.database_schema_staged
+            .retain(|(known, _), _| known != source);
         self.database_errors.retain(|(known, _), _| known != source);
         self.database_loading.retain(|(known, _)| known != source);
         self.database_schemas
@@ -9473,6 +9599,10 @@ impl DatabasePanel {
                     self.errors.remove(&id);
                     self.forget_databases(&id);
                 }
+                if address_moved || known.url != source.url || known.kind != source.kind {
+                    // The cached schema belongs to the old address or product.
+                    database::forget_schema_cache(&self.state_dir, &id);
+                }
                 if known.kind != source.kind || known.driver_jar != source.driver_jar {
                     self.driver_failed.remove(&id);
                 }
@@ -10420,6 +10550,13 @@ impl DatabasePanel {
                         AfterConnect::Schema
                     };
                     self.connect_then(source.clone(), then, cx);
+                } else if !open
+                    && !self.schema_loaded.contains(source)
+                    && !self.schema_loading.contains(source)
+                    && !self.schema_staged.contains_key(source)
+                {
+                    // A cached schema shows at once; refresh it in the background once.
+                    self.request_schema(source.clone(), cx);
                 }
             }
             database_tree::Action::Database { source, database } => {

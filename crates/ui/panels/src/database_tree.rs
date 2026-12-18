@@ -221,7 +221,7 @@ pub(crate) fn entries(input: &Input) -> Vec<Entry> {
         if !open {
             continue;
         }
-        if input.loading.contains(&source.id) {
+        if input.loading.contains(&source.id) && tables.is_empty() {
             rows.push(Entry {
                 id: format!("database-reading-{}", source.id),
                 kind: Kind::Notice,
@@ -264,14 +264,6 @@ pub(crate) fn entries(input: &Input) -> Vec<Entry> {
                     continue;
                 }
                 let key = (source.id.clone(), database.clone());
-                if input.database_loading.contains(&key) {
-                    push_notice(&mut rows, 2, "Reading the database…");
-                    continue;
-                }
-                if let Some(error) = input.database_errors.get(&key) {
-                    push_notice(&mut rows, 2, error);
-                    continue;
-                }
                 let tables = match current.as_deref() {
                     Some(current) if current.eq_ignore_ascii_case(database) => tables,
                     _ => input
@@ -279,6 +271,16 @@ pub(crate) fn entries(input: &Input) -> Vec<Entry> {
                         .get(&key)
                         .map_or(&[][..], Vec::as_slice),
                 };
+                if input.database_loading.contains(&key) && tables.is_empty() {
+                    push_notice(&mut rows, 2, "Reading the database…");
+                    continue;
+                }
+                if let Some(error) = input.database_errors.get(&key)
+                    && tables.is_empty()
+                {
+                    push_notice(&mut rows, 2, error);
+                    continue;
+                }
                 push_schemas(&mut rows, input, source, Some(database), tables, &filter, 2);
             }
         } else {

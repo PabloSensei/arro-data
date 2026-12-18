@@ -1,10 +1,12 @@
 //! What the console shows: the tree of a source and the answer to one statement.
 
+use serde::{Deserialize, Serialize};
+
 use crate::data::Dialect;
 use crate::protocol::Value;
 
 /// One catalog of a source, with the schemas under it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Schema {
     pub catalog: Option<String>,
     pub schema: String,
@@ -12,7 +14,7 @@ pub struct Schema {
 }
 
 /// Whether a table is a table or a view.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TableKind {
     #[default]
     Table,
@@ -21,7 +23,7 @@ pub enum TableKind {
 
 /// One table or view with what the driver knows about it. A driver that cannot answer
 /// some of it sends the rest and says that the part is missing.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Table {
     pub schema: String,
     pub name: String,
@@ -33,7 +35,7 @@ pub struct Table {
     pub partial: bool,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Column {
     pub name: String,
     /// The type name of the driver, such as `VARCHAR` or `NUMERIC(10,2)`.
@@ -44,7 +46,7 @@ pub struct Column {
 }
 
 /// How the console reads a value, not the exact type of the driver.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ColumnKind {
     Integer,
     Decimal,
@@ -59,14 +61,14 @@ pub enum ColumnKind {
     Other,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Index {
     pub name: String,
     pub unique: bool,
     pub columns: Vec<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForeignKey {
     pub name: String,
     pub columns: Vec<String>,
