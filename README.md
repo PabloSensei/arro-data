@@ -42,7 +42,7 @@
 </p>
 
 > [!NOTE]
-> **Arro Data `0.6.1`** caches source schemas on disk and refreshes them silently in the background: expanding a connection shows its last known tables immediately instead of reloading them, and **Refresh Schema** / `F5` swaps in the new tables only when the whole schema has been read. Query console actions, the **SQL Consoles** filter and context menu, and **Clear Results** from 0.6.0 remain included. Bug reports and feedback are welcome.
+> **Arro Data `0.7.0`** adds **DataGrip data source import** (JDBC URLs, users and products from `dataSources.xml`, without passwords; imported connections are mapped by UUID so DataGrip consoles land in the right source), **clipboard paste** into the data grid (`Ctrl+V` or **Paste** fills a TSV block from the selected cell and adds rows for extra lines), and a **SQL group in the editor context menu** (`Execute`, `Run SQL Script`, `Explain Plan`, `Explain Analyze`, `Format SQL`, `Go to Object`, `Saved Queries…`, `Query History…`). Schema caching and console improvements from 0.6.x remain included. Bug reports and feedback are welcome.
 
 ## Why Arro Data
 
@@ -64,6 +64,7 @@
   - Manage databases, schemas, tables, and indexes from the keyboard: `Shift+F6` renames the selected object (`Rename Database…`, `Rename Schema…`, `Rename Table…`) and `Delete` opens `Drop Database…`, `Drop Schema…`, `Drop Table`/`Drop View`, or `Drop Index…` with SQL preview; schema and table actions run in the database of the selected node.
   - Database and schema context menus offer **New Query Console** and **Open Console** routed to the database of the selected node.
   - **Import DataGrip Consoles…** from the source context menu or from the startup notice (`Import…`): pick the found DataGrip consoles, choose the target source, and consoles already imported are not offered again.
+  - **Import DataGrip Data Sources…** from the source menu (or Find Action `database.import_datagrip_sources`): imports JDBC URLs, user names, and database products from DataGrip's `dataSources.xml` without passwords; already present connections are skipped, and imported sources are mapped by UUID so DataGrip consoles target the right connection automatically.
   - Mark production sources with **Environment Color Tags** (`Red`, `Amber`, `Green`, `Blue`, `Purple`) and **Read-only Mode** — mutating statements (`INSERT`, `UPDATE`, `DELETE`, `DROP`, `TRUNCATE`, `ALTER`) require explicit confirmation before running.
   - Portable **Export / Import Data Sources** JSON bundles (strictly excluding passwords) and secure credential storage via system keyring (plus `0600` local fallback vault on Linux environments without `secret-service`).
 
@@ -74,6 +75,7 @@
   - **Run Script** button in the SQL console toolbar and `.sql` file bar runs every statement in the script without the `StatementChooserModal`, respecting `Stop Run SQL Script at the first error`, the row limit, and the Read-Only guard; `Ctrl+Enter` remains for the statement at the caret or a selection. **Clear Results** in the console toolbar removes the finished result tabs of the selected source and database.
   - Open, rename, duplicate, and switch between multiple consoles per source (`console`, `console 2`, …), **Local History…** snapshots of console text on every run with restore, plus a persistent **Saved Queries & Bookmarks** library with folders and instant search.
   - The **SQL Consoles** tool window on the left stripe lists **all consoles of every source** (open and closed), highlights the active console, opens a closed console on click, filters consoles by name, and offers **`+ New Console`** and **`Import DataGrip…`** buttons; right-clicking a console opens **Open**, **Rename Console…**, **Duplicate Console**, **Delete Console**, and **Local History…**.
+  - Right-clicking a SQL console or `.sql` file opens a SQL group in the editor context menu: **Execute** (`Ctrl+Enter`), **Run SQL Script**, **Explain Plan**, **Explain Analyze**, **Format SQL**, **Go to Object**, **Saved Queries…**, and **Query History…**.
   - Explicit **Connection → Database → Schema** selectors right on consoles and project `.sql` files, routing queries, transactions (`Auto-commit` / manual `Commit` & `Rollback`), and data tabs to the chosen server database.
 
 - **Bottom Results Dock, Analytics & Result Diff**
@@ -81,7 +83,7 @@
   - Client-side instant result filtering (`Ctrl+F`), **Column Statistics…** profiling (`Total`, `Non-null`, `Null %`, `Distinct`, `Min`/`Max`/`Sum`/`Avg`, and clickable top values), JSON-aware **Value Viewer**, **Compare Results…** row/cell diffing with Markdown export, **Copy As** (`CSV`, `TSV`, `Markdown`, `SQL INSERT`, `JSON`, `HTML`), and result column header actions to **Hide Column**, **Show All Columns**, or **Copy Column Name**.
 
 - **Data Editor & Generators**
-  - In-place cell editing with staged diffs, **Clone Row** (`Ctrl+D`), **Filter by Value**, `Submit` / `Revert`, server-side sorting and `WHERE` filtering (multi-column sort with `Shift+click` on headers, **Clear Sort**), **Go to Row…** (`Ctrl+G`, can jump to a row on another page), **Go to Referenced Row**, **Find Referencing Rows**, **Transpose** view, **Column Statistics…**, side **Value Editor**, and live selection aggregates (`Sum` / `Avg`).
+  - In-place cell editing with staged diffs, **Clone Row** (`Ctrl+D`), **Paste** (`Ctrl+V` or the cell context menu) of a TSV block from the clipboard starting at the selected cell (extra clipboard lines become new rows), **Filter by Value**, `Submit` / `Revert`, server-side sorting and `WHERE` filtering (multi-column sort with `Shift+click` on headers, **Clear Sort**), **Go to Row…** (`Ctrl+G`, can jump to a row on another page), **Go to Referenced Row**, **Find Referencing Rows**, **Transpose** view, **Column Statistics…**, side **Value Editor**, and live selection aggregates (`Sum` / `Avg`).
   - Column header resize by dragging the right edge, double-click to auto-fit a column, hide/show data grid columns (**Hide Column** / **Show All Columns**), **Select in Database Tree**, **Import Data from File…** (`CSV` / `TSV` / `JSON` auto-mapped to table columns in batches), and **Generate Test Data…** (`DataGeneratorDialog` with realistic per-column generators).
 
 - **ER Diagrams, Schema Compare & Table Designer**

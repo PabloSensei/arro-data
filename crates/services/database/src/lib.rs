@@ -55,7 +55,7 @@ pub use console_history::{
 };
 pub use data::{
     Cell, DataModel, DataRow, Dialect, NO_KEY, PageQuery, Plan, RowKind, SortKey, Statement,
-    TableRef, csv, identifying_columns, insert_literal, tsv,
+    TableRef, csv, identifying_columns, insert_literal, parse_paste, tsv,
 };
 pub use ddl::{
     CreateDatabaseOptions, create_database_statement, create_database_statement_with_options,
@@ -177,6 +177,8 @@ pub use statement_scope::{
 mod bookmarks;
 pub use bookmarks::{BookmarkStore, SavedQuery};
 pub use datagrip::{
-    DataGripConsole, default_roots, discover_consoles, import_consoles, imported_ids,
-    pending_consoles,
+    DataGripConsole, DataGripSource, default_roots, discover_consoles, discover_sources,
+    import_consoles, imported_ids, imported_sources, mapped_source_for_console, pending_consoles,
+    pending_sources, record_imported_source, record_imported_sources, source_id_of_console,
+    source_key_of_console,
 };

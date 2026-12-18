@@ -6,7 +6,7 @@
 //! for what the project has and starts a helper through it. The helper and its protocol
 //! live in `services/database`.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,12 +15,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ::base::Cancel;
 use database::{
-    Column, Command, DataGripConsole, Dialect, DownloadProgress, Driver, DriverKind, Event,
-    ExecutionScope, ExplainNode, ExplainPlan, ExportFormat, Exporter, HistoryEntry, HistoryStore,
-    Index, Launch, MAX_RESULT_BYTES, MAX_RESULT_ROWS, ObjectEntry, ObjectKind, Param,
-    PasswordStore, QuickDocTarget, ResultSet, Secret, Session, Source, SourceColor, SourceId,
-    SourceSafety, SourceSafetyStore, SourceStore, Suggestion, Support, Table, TableKind, TableRef,
-    Value, asked_parameters, bind_parameters,
+    Column, Command, DataGripConsole, DataGripSource, Dialect, DownloadProgress, Driver,
+    DriverKind, Event, ExecutionScope, ExplainNode, ExplainPlan, ExportFormat, Exporter,
+    HistoryEntry, HistoryStore, Index, Launch, MAX_RESULT_BYTES, MAX_RESULT_ROWS, ObjectEntry,
+    ObjectKind, Param, PasswordStore, QuickDocTarget, ResultSet, Secret, Session, Source,
+    SourceColor, SourceId, SourceSafety, SourceSafetyStore, SourceStore, Suggestion, Support,
+    Table, TableKind, TableRef, Value, asked_parameters, bind_parameters,
 };
 use editor_view::{EditorView, ExtraTemplates, FileBar, RunFiles};
 use lang_api::{
@@ -45,6 +45,7 @@ use crate::database_console_history::{ConsoleHistoryModal, OnConsoleRestore};
 use crate::database_console_manage::{OnConsoleRename, RenameConsoleModal};
 use crate::database_data::DatabaseDataView;
 use crate::database_datagrip::DataGripImportModal;
+use crate::database_datagrip_sources::DataGripSourcesModal;
 use crate::database_diagram::DatabaseDiagramView;
 use crate::database_generator::{DataGeneratorDialog, GeneratorAction};
 use crate::database_go_to::{GoToObjectModal, OpenObject};
@@ -94,6 +95,8 @@ const CONTEXT: &str = "Database";
 
 /// The command that opens the Import DataGrip Consoles window from a notice or Find Action.
 pub(crate) const DATAGRIP_IMPORT_COMMAND: &str = "database.import_datagrip";
+/// The command that opens the Import DataGrip Data Sources window from Find Action.
+pub(crate) const DATAGRIP_SOURCES_COMMAND: &str = "database.import_datagrip_sources";
 
 macro_rules! database_keys {
     ($(($keys:literal, $action:ident, $idea:expr, $mac:expr)),* $(,)?) => {
@@ -1480,6 +1483,11 @@ impl DatabasePanel {
                     .filter(known)
             })
             .or_else(|| self.sources.first().map(|source| source.id.clone()))
+    }
+
+    /// The DataGrip source ids that are matched to the sources of the project.
+    pub(crate) fn datagrip_source_map(&self) -> BTreeMap<String, String> {
+        database::datagrip::imported_sources(&self.state_dir)
     }
 
     /// The sources that the files of the project suggest.
@@ -3207,6 +3215,79 @@ impl DatabasePanel {
             )
         });
         cx.notify();
+    }
+
+    /// Opens the Import DataGrip Data Sources window with the connections of DataGrip
+    /// that the project does not have yet, or sets the status when there are none.
+    pub(crate) fn show_datagrip_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(handle) = window.window_handle().downcast::<Workspace>() {
+            self.window = Some(handle);
+        }
+        let sources = database::datagrip::pending_sources(
+            &self.datagrip_roots,
+            &self.state_dir,
+            &self.sources,
+        );
+        if sources.is_empty() {
+            self.status = Some("No new DataGrip data sources were found.".to_owned());
+            cx.notify();
+            return;
+        }
+        self.show_modal_later(cx, move |panel, workspace, window, cx| {
+            DataGripSourcesModal::show(panel, sources, workspace, window, cx)
+        });
+        cx.notify();
+    }
+
+    /// Adds the chosen DataGrip data sources to the project, remembers the mapping of
+    /// their DataGrip ids to the project sources and saves the sources. A source that
+    /// matches an existing one by product and address is not added twice; its mapping
+    /// points at the existing source. Returns how many sources were added.
+    pub(crate) fn import_datagrip_sources(
+        &mut self,
+        chosen: Vec<DataGripSource>,
+        cx: &mut Context<Self>,
+    ) -> usize {
+        let mut added = 0usize;
+        let mut mappings: Vec<(String, SourceId)> = Vec::new();
+        for source in chosen {
+            let existing = self
+                .sources
+                .iter()
+                .find(|known| known.kind == source.kind && known.url.trim() == source.url.trim())
+                .map(|known| known.id.clone());
+            let id = if let Some(existing) = existing {
+                existing
+            } else {
+                let id = self.unique_id(&source.name);
+                self.sources.push(Source {
+                    id: id.clone(),
+                    name: source.name,
+                    kind: source.kind,
+                    url: source.url,
+                    user: source.user,
+                    module: None,
+                    driver_jar: None,
+                });
+                added += 1;
+                id
+            };
+            mappings.push((source.id, id));
+        }
+        let record = database::datagrip::record_imported_sources(&self.state_dir, &mappings);
+        if added > 0 {
+            if self.selected.is_none() {
+                self.selected = self.sources.first().map(|source| source.id.clone());
+            }
+            self.save_sources(cx);
+        }
+        let message = format!("Imported {added} DataGrip data source(s).");
+        self.status = Some(match record {
+            Ok(()) => message,
+            Err(error) => format!("{message} The mapping is not saved: {error}"),
+        });
+        cx.notify();
+        added
     }
 
     /// Writes the chosen consoles as new consoles of the target source, sets the status
@@ -6815,6 +6896,7 @@ impl DatabasePanel {
         let properties_source = source.id.clone();
         let datagrip = panel.clone();
         let datagrip_source = source.id.clone();
+        let datagrip_sources = panel.clone();
         let duplicate = panel.clone();
         let duplicate_source = source.id.clone();
         let connect = panel.clone();
@@ -6850,6 +6932,11 @@ impl DatabasePanel {
                 datagrip.update(cx, |panel, cx| {
                     panel.selected = Some(datagrip_source.clone());
                     panel.show_datagrip_import(window, cx);
+                });
+            }),
+            MenuEntry::new("Import DataGrip Data Sources…", move |window, cx| {
+                datagrip_sources.update(cx, |panel, cx| {
+                    panel.show_datagrip_sources(window, cx);
                 });
             }),
             MenuEntry::separator(),
@@ -8762,7 +8849,7 @@ impl DatabasePanel {
     /// Opens the Saved Queries window over a SQL file: the selection or the whole text of
     /// its editor waits there for a name, and the dialect of the source stays with the
     /// query. A query of the library lands at the caret or runs against the source.
-    fn open_saved_queries(
+    pub(crate) fn open_saved_queries(
         &mut self,
         source: SourceId,
         path: PathBuf,
@@ -12596,7 +12683,7 @@ impl DatabasePanel {
     /// Opens the Query History window of the console of a source, or of every source when
     /// the caller names none. The chosen SQL goes into the console it was opened from, or
     /// opens in a new console of its source and database.
-    fn open_query_history(
+    pub(crate) fn open_query_history(
         &mut self,
         source: Option<SourceId>,
         window: &mut Window,
@@ -14745,6 +14832,58 @@ pub(crate) fn run_script(
     let database = panel.read(cx).console_database_of(&path);
     panel.update(cx, |panel, cx| {
         panel.run_script_in(source, database, text, cx)
+    });
+}
+
+/// Explain Plan or Explain Analyze of the statement at the caret of a `.sql` console or
+/// script, from the context menu of its editor. `analyze` runs the statement and reads the
+/// numbers of every step of its plan.
+pub(crate) fn explain_sql_file(
+    workspace: &mut Workspace,
+    view: &Entity<EditorView>,
+    analyze: bool,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let path = view.read(cx).path().to_path_buf();
+    if !crate::database_console::is_sql_file(&path) {
+        return;
+    }
+    let Some(panel) = cx
+        .try_global::<ActiveDatabase>()
+        .map(|panel| panel.0.clone())
+    else {
+        return;
+    };
+    let Some(source) = panel.read(cx).source_of_script(&path) else {
+        workspace.notify_warning(
+            if analyze {
+                "Explain Analyze"
+            } else {
+                "Explain Plan"
+            },
+            "Choose a data source in the bar above the file.",
+            cx,
+        );
+        return;
+    };
+    let text = {
+        let editor = view.read(cx);
+        editor.selected_text().or_else(|| {
+            let line = editor.caret().0;
+            editor
+                .text()
+                .and_then(|text| database::statement_at(&text, line))
+        })
+    };
+    let Some(text) = text else {
+        return;
+    };
+    let dock = panel.read(cx).results_dock().unwrap_or(DATABASE_TOOL);
+    workspace.show_tool(dock, window, cx);
+    panel.update(cx, |panel, cx| {
+        let database = panel.console_database_of(&path);
+        panel.explain_in(source, database, text, analyze, cx)
     });
 }
 

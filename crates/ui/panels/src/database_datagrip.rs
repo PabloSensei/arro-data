@@ -57,20 +57,30 @@ impl DataGripImportModal {
         cx: &mut Context<Workspace>,
     ) {
         let active_path = workspace.active_path();
-        let (sources, preferred) = {
+        let (sources, imported_sources, preferred) = {
             let panel = panel.read(cx);
             (
                 panel.sources(),
+                panel.datagrip_source_map(),
                 panel.preferred_import_source(active_path.as_deref()),
             )
         };
         let target = consoles
             .iter()
             .find_map(|console| {
-                let name = console.source_name.as_deref()?.trim().to_lowercase();
+                let key = database::datagrip::source_id_of_console(console)?;
+                let mapped = imported_sources.get(key)?;
                 sources
                     .iter()
-                    .position(|source| source.name.trim().to_lowercase() == name)
+                    .position(|source| source.id.as_str() == mapped.as_str())
+            })
+            .or_else(|| {
+                consoles.iter().find_map(|console| {
+                    let name = console.source_name.as_deref()?.trim().to_lowercase();
+                    sources
+                        .iter()
+                        .position(|source| source.name.trim().to_lowercase() == name)
+                })
             })
             .or_else(|| preferred.and_then(|id| sources.iter().position(|source| source.id == id)))
             .unwrap_or(0);

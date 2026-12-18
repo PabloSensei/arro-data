@@ -220,6 +220,10 @@ fn build(
     let git = cx
         .try_global::<crate::git::ActiveGit>()
         .is_some_and(|git| git.0.read(cx).repo().is_some());
+    let sql_file = crate::database_console::is_sql_file(&path);
+    let database_panel = cx
+        .try_global::<crate::database_panel::ActiveDatabase>()
+        .map(|panel| panel.0.clone());
 
     let key = |action: &str| model.key(action);
     let entry = |label, action, enabled| action_entry(label, action, enabled, &view, key(action));
@@ -405,7 +409,7 @@ fn build(
             .colored_icon(),
         );
     }
-    if crate::database_console::is_sql_file(&path) {
+    if sql_file && database_panel.is_none() {
         let runner = workspace.clone();
         run.push(
             MenuEntry::new("Run SQL Script", move |window, cx| {
@@ -420,6 +424,116 @@ fn build(
         );
     }
     push_group(&mut entries, run);
+
+    // The SQL actions of a console or a `.sql` script of the project, beside Run.
+    if sql_file && let Some(panel) = database_panel {
+        let sql_source = panel.read(cx).source_of_script(&path);
+        let mut sql = Vec::new();
+        let runner = workspace.clone();
+        let clicked = view.clone();
+        sql.push(
+            MenuEntry::new("Execute", move |window, cx| {
+                runner
+                    .update(cx, |workspace, cx| {
+                        crate::database_panel::run_line(&clicked, 0, workspace, window, cx);
+                    })
+                    .ok();
+            })
+            .shortcut("Ctrl+Enter")
+            .icon("run/run")
+            .colored_icon(),
+        );
+        let runner = workspace.clone();
+        sql.push(
+            MenuEntry::new("Run SQL Script", move |window, cx| {
+                runner
+                    .update(cx, |workspace, cx| {
+                        crate::database_panel::run_script(workspace, window, cx)
+                    })
+                    .ok();
+            })
+            .icon("run/run")
+            .colored_icon(),
+        );
+        for (label, analyze) in [("Explain Plan", false), ("Explain Analyze", true)] {
+            let runner = workspace.clone();
+            let clicked = view.clone();
+            let mut row = MenuEntry::new(label, move |window, cx| {
+                runner
+                    .update(cx, |workspace, cx| {
+                        crate::database_panel::explain_sql_file(
+                            workspace, &clicked, analyze, window, cx,
+                        );
+                    })
+                    .ok();
+            })
+            .icon("run/profiler");
+            if !analyze {
+                row = row.shortcut("Alt+Shift+E");
+            }
+            sql.push(row);
+        }
+        let clicked = view.clone();
+        sql.push(
+            MenuEntry::new("Format SQL", move |_, cx| {
+                let settings = cx
+                    .try_global::<workspace::Settings>()
+                    .cloned()
+                    .unwrap_or_default();
+                clicked.update(cx, |view, cx| {
+                    if let Some(edit) = crate::database_console::format_editor_edit(view, &settings)
+                    {
+                        view.apply_document_edits(vec![edit], cx);
+                    }
+                });
+            })
+            .shortcut("Ctrl+Alt+L")
+            .icon("general/wordWrap"),
+        );
+        let go = match sql_source.clone() {
+            Some(source) => {
+                let panel = panel.clone();
+                let path = path.clone();
+                MenuEntry::new("Go to Object", move |window, cx| {
+                    panel.update(cx, |panel, cx| {
+                        panel.open_object_at_caret(source.clone(), &path, window, cx)
+                    });
+                })
+            }
+            None => MenuEntry::disabled("Go to Object"),
+        };
+        sql.push(go.icon("general/locate"));
+        let saved = match sql_source.clone() {
+            Some(source) => {
+                let panel = panel.clone();
+                let path = path.clone();
+                let editor = view.downgrade();
+                MenuEntry::new("Saved Queries…", move |window, cx| {
+                    panel.update(cx, |panel, cx| {
+                        panel.open_saved_queries(
+                            source.clone(),
+                            path.clone(),
+                            editor.clone(),
+                            window,
+                            cx,
+                        );
+                    });
+                })
+            }
+            None => MenuEntry::disabled("Saved Queries…"),
+        };
+        sql.push(saved.icon("general/star"));
+        let history = {
+            let panel = panel.clone();
+            MenuEntry::new("Query History…", move |window, cx| {
+                panel.update(cx, |panel, cx| {
+                    panel.open_query_history(sql_source.clone(), window, cx)
+                });
+            })
+        };
+        sql.push(history.icon("general/history"));
+        push_group(&mut entries, sql);
+    }
 
     // Local History and Git.
     let mut scm = Vec::new();

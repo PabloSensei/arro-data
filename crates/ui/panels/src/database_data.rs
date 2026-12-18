@@ -12,7 +12,7 @@ use std::sync::Arc;
 use database::{
     Column, ColumnProfile, DataModel, Dialect, ExportFormat, PageQuery, Plan, RowKind,
     SelectionStats, SortKey, SourceId, Table, TableKind, TableRef, Value, compute_column_stats,
-    format_selection, identifying_columns, insert_literal, selection_stats, tsv,
+    format_selection, identifying_columns, insert_literal, parse_paste, selection_stats, tsv,
 };
 use ui_kit::gpui::{
     DispatchPhase, ListHorizontalSizingBehavior, Modifiers, MouseMoveEvent, MouseUpEvent,
@@ -1201,6 +1201,105 @@ impl DatabaseDataView {
             Err(text) => self.error = Some(text),
         }
         cx.notify();
+    }
+
+    /// Pastes the text of the clipboard as a block of cells from the selected cell down and to
+    /// the right. A read-only table, a table without a key on its existing rows, a column that
+    /// is binary and a block wider than the columns that are left keep the model as it was.
+    /// The model applies the block to a copy, so a value that does not fit its column leaves
+    /// every cell unchanged.
+    fn paste(&mut self, cx: &mut Context<Self>) {
+        if self.busy(cx) {
+            return;
+        }
+        if self.is_read_only() {
+            self.error = None;
+            self.status = self.read_only_reason();
+            cx.notify();
+            return;
+        }
+        let Some((row, column)) = self.selected else {
+            self.error = None;
+            self.status = Some("Select a cell to paste into.".to_owned());
+            cx.notify();
+            return;
+        };
+        let text = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .unwrap_or_default();
+        if text.is_empty() {
+            self.error = None;
+            self.status = Some("The clipboard is empty.".to_owned());
+            cx.notify();
+            return;
+        }
+        let block = match parse_paste(&text) {
+            Ok(block) => block,
+            Err(message) => {
+                self.error = Some(message);
+                self.status = None;
+                cx.notify();
+                return;
+            }
+        };
+        let width = block.iter().map(Vec::len).max().unwrap_or(0);
+        if block.is_empty() || width == 0 {
+            self.error = None;
+            self.status = Some("The clipboard is empty.".to_owned());
+            cx.notify();
+            return;
+        }
+        let columns = self.model.columns().len();
+        if column >= columns || column + width > columns {
+            let left = columns.saturating_sub(column);
+            self.error = Some(format!(
+                "The pasted block is {width} column(s) wide, but only {left} column(s) are \
+                 left from the selected cell."
+            ));
+            self.status = None;
+            cx.notify();
+            return;
+        }
+        if (column..column + width).any(|index| !self.model.is_editable_column(index)) {
+            self.error = None;
+            self.status =
+                Some("The pasted block covers a binary column, which cannot take text.".to_owned());
+            cx.notify();
+            return;
+        }
+        let touches_existing = (0..block.len()).any(|offset| {
+            self.model
+                .row(row + offset)
+                .is_some_and(|found| found.kind() != RowKind::New)
+        });
+        if touches_existing && !self.model.has_key() {
+            self.error = None;
+            self.status = Some(NO_KEY_HINT.to_owned());
+            cx.notify();
+            return;
+        }
+        match self.model.paste_cells(row, column, &block) {
+            Ok(()) => {
+                let end = (row + block.len() - 1, column + width - 1);
+                self.anchor = Some((row, column));
+                self.selected = Some(end);
+                self.rects = vec![Span::new(Pick::Cells, (row, column), end)];
+                self.drag = None;
+                self.error = None;
+                self.status = Some(format!(
+                    "Pasted {} row(s) × {width} column(s); Submit saves them.",
+                    block.len()
+                ));
+                self.scroll.scroll_to_item(end.0, ScrollStrategy::Nearest);
+                cx.notify();
+            }
+            Err(message) => {
+                self.error = Some(message);
+                self.status = None;
+                cx.notify();
+            }
+        }
     }
 
     fn add_row(&mut self, cx: &mut Context<Self>) {
@@ -2463,6 +2562,7 @@ impl DatabaseDataView {
             ("delete", true, _) => self.delete_row(cx),
             ("n", true, true) => self.set_null(cx),
             ("c", true, _) => self.copy(cx),
+            ("v", true, false) => self.paste(cx),
             ("a", true, false) => self.select_all(cx),
             ("enter", false, false) => {
                 if let Some((row, column)) = self.selected {
@@ -2827,6 +2927,7 @@ impl DatabaseDataView {
     /// The menu of the grid and of a cell: the copy of the selected rows.
     fn menu(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         let view = cx.entity();
+        let paste = view.clone();
         let copy = view.clone();
         let csv = view.clone();
         let tsv = view.clone();
@@ -2844,11 +2945,20 @@ impl DatabaseDataView {
         let condition = (!self.transpose)
             .then(|| self.selected_condition())
             .flatten();
+        let can_paste = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .is_some_and(|text| !text.is_empty());
         let mut entries = vec![
             MenuEntry::new("Copy", move |_, cx| {
                 copy.update(cx, |view, cx| view.copy(cx));
             })
             .shortcut("Ctrl+C"),
+            MenuEntry::new("Paste", move |_, cx| {
+                paste.update(cx, |view, cx| view.paste(cx));
+            })
+            .shortcut("Ctrl+V")
+            .enabled(can_paste),
             MenuEntry::new("Copy as INSERT", move |_, cx| {
                 insert.update(cx, |view, cx| view.copy_as(ExportFormat::SqlInsert, cx));
             }),

@@ -607,6 +607,86 @@ impl DataModel {
             .is_some_and(|column| column.kind != ColumnKind::Binary)
     }
 
+    /// Puts a block of text cells into the grid from `(row, column)` down and to the right.
+    /// Existing rows take the text as an editor does; rows below the page are added, and a
+    /// key column of a new row that the block leaves empty stays unset for the database
+    /// default. An empty cell of an existing row is NULL in a nullable column and an empty
+    /// string in a text column that does not allow NULL. The block is applied to a copy, so
+    /// an error leaves the model as it was.
+    pub fn paste_cells(
+        &mut self,
+        row: usize,
+        column: usize,
+        block: &[Vec<String>],
+    ) -> Result<(), String> {
+        let width = block.iter().map(Vec::len).max().unwrap_or(0);
+        if width == 0 {
+            return Ok(());
+        }
+        let columns = self.columns.len();
+        if column >= columns || column + width > columns {
+            let left = columns.saturating_sub(column);
+            return Err(format!(
+                "The pasted block is {width} column(s) wide, but only {left} column(s) are \
+                 left from the selected cell."
+            ));
+        }
+        for index in column..column + width {
+            if !self.is_editable_column(index) {
+                return Err(format!(
+                    "{} is a binary column and cannot take text.",
+                    self.columns[index].name
+                ));
+            }
+        }
+        let touches_existing = (0..block.len()).any(|offset| {
+            self.rows
+                .get(row + offset)
+                .is_some_and(|found| found.original.is_some())
+        });
+        if touches_existing && !self.has_key() {
+            return Err(NO_KEY.to_owned());
+        }
+        let mut next = self.clone();
+        for (offset, fields) in block.iter().enumerate() {
+            let target = row + offset;
+            while next.rows.len() <= target {
+                next.add_row();
+            }
+            let new_row = next.rows[target].original.is_none();
+            for (index, text) in fields.iter().enumerate() {
+                let target_column = column + index;
+                let column = &next.columns[target_column];
+                let name = column.name.clone();
+                let nullable = column.nullable;
+                let kind = column.kind;
+                let key = next.key.contains(&target_column);
+                if text.is_empty() {
+                    if new_row && key {
+                        continue;
+                    }
+                    if nullable {
+                        next.set_null(target, target_column)
+                            .map_err(|message| format!("Row {}: {name}: {message}", target + 1))?;
+                    } else if matches!(kind, ColumnKind::Text | ColumnKind::Other) {
+                        next.set_text(target, target_column, "")
+                            .map_err(|message| format!("Row {}: {name}: {message}", target + 1))?;
+                    } else {
+                        return Err(format!(
+                            "Row {}: {name} does not allow NULL or an empty value.",
+                            target + 1
+                        ));
+                    }
+                } else {
+                    next.set_text(target, target_column, text)
+                        .map_err(|message| format!("Row {}: {name}: {message}", target + 1))?;
+                }
+            }
+        }
+        *self = next;
+        Ok(())
+    }
+
     /// The unsaved rows as the statements of one transaction.
     pub fn plan(&self, dialect: Dialect, table: &TableRef) -> Plan {
         let mut plan = Plan::default();
@@ -951,6 +1031,90 @@ pub fn tsv(rows: &[Vec<Value>]) -> String {
         .map(|row| row.iter().map(Value::text).collect::<Vec<_>>().join("\t"))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// Reads the text of the clipboard as the rows and cells of a table: rows by line breaks,
+/// cells by tabs. A cell that starts with a double quote may hold tabs, line breaks and two
+/// quotes for one quote, as spreadsheets write it. One line break at the end of the text
+/// does not start an empty row.
+pub fn parse_paste(text: &str) -> Result<Vec<Vec<String>>, String> {
+    if text.is_empty() {
+        return Ok(Vec::new());
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let length = chars.len();
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut cell = String::new();
+    let mut started = false;
+    let mut index = 0;
+    while index < length {
+        let character = chars[index];
+        if character == '"' && cell.is_empty() {
+            index += 1;
+            let mut closed = false;
+            while index < length {
+                let current = chars[index];
+                if current == '"' {
+                    if chars.get(index + 1) == Some(&'"') {
+                        cell.push('"');
+                        index += 2;
+                    } else {
+                        index += 1;
+                        closed = true;
+                        break;
+                    }
+                } else if current == '\r' {
+                    cell.push('\n');
+                    index += if chars.get(index + 1) == Some(&'\n') {
+                        2
+                    } else {
+                        1
+                    };
+                } else {
+                    cell.push(current);
+                    index += 1;
+                }
+            }
+            if !closed {
+                return Err("The clipboard text has a quote that is not closed.".to_owned());
+            }
+            // Text after the closing quote before a delimiter is kept as part of the cell.
+            while index < length && !matches!(chars[index], '\t' | '\n' | '\r') {
+                cell.push(chars[index]);
+                index += 1;
+            }
+            started = true;
+            continue;
+        }
+        match character {
+            '\t' => {
+                row.push(std::mem::take(&mut cell));
+                started = true;
+                index += 1;
+            }
+            '\n' | '\r' => {
+                index += if character == '\r' && chars.get(index + 1) == Some(&'\n') {
+                    2
+                } else {
+                    1
+                };
+                row.push(std::mem::take(&mut cell));
+                rows.push(std::mem::take(&mut row));
+                started = false;
+            }
+            other => {
+                cell.push(other);
+                started = true;
+                index += 1;
+            }
+        }
+    }
+    if started || !row.is_empty() || !cell.is_empty() {
+        row.push(cell);
+        rows.push(row);
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]
@@ -1613,5 +1777,180 @@ mod tests {
         key.into_iter()
             .map(|index| table.columns[index].name.clone())
             .collect()
+    }
+
+    fn cells(rows: &[&[&str]]) -> Vec<Vec<String>> {
+        rows.iter()
+            .map(|row| row.iter().map(|cell| (*cell).to_owned()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn clipboard_text_is_read_as_rows_and_cells() {
+        assert_eq!(parse_paste("").unwrap(), Vec::<Vec<String>>::new());
+        assert_eq!(
+            parse_paste("10\tAnna\n20\tBob\n").unwrap(),
+            cells(&[&["10", "Anna"], &["20", "Bob"]])
+        );
+        assert_eq!(
+            parse_paste("10\tAnna\r\n20\tBob").unwrap(),
+            cells(&[&["10", "Anna"], &["20", "Bob"]])
+        );
+        assert_eq!(
+            parse_paste("\"a\tb\"\t\"x\"\"y\"\n\"line1\nline2\"\tz\n").unwrap(),
+            cells(&[&["a\tb", "x\"y"], &["line1\nline2", "z"]])
+        );
+        assert_eq!(parse_paste("\"\"\t\"\"\n").unwrap(), cells(&[&["", ""]]));
+        assert_eq!(parse_paste("a\n\n").unwrap(), cells(&[&["a"], &[""]]));
+        assert!(parse_paste("\"open\tcell").is_err());
+    }
+
+    #[test]
+    fn a_pasted_block_updates_existing_cells_and_adds_rows() {
+        let mut model = model();
+        model
+            .paste_cells(
+                0,
+                0,
+                &cells(&[
+                    &["10", "Ann Lee", "31"],
+                    &["20", "Bob", "41"],
+                    &["30", "Cara"],
+                ]),
+            )
+            .unwrap();
+
+        assert_eq!(model.row_count(), 3);
+        assert_eq!(
+            model.row(0).and_then(|row| row.cell(0)),
+            Some(&Value::Integer(10))
+        );
+        assert_eq!(
+            model.row(0).and_then(|row| row.cell(1)),
+            Some(&Value::Text("Ann Lee".into()))
+        );
+        let third = model.row(2).expect("the third row is added");
+        assert_eq!(third.kind(), RowKind::New);
+        assert_eq!(third.cell(0), Some(&Value::Integer(30)));
+        assert_eq!(third.cell(1), Some(&Value::Text("Cara".into())));
+        assert_eq!(
+            third.cell(2),
+            None,
+            "the column outside the block stays unset"
+        );
+        let plan = model.plan(Dialect::H2, &table());
+        assert_eq!(
+            plan.statements[2].sql,
+            "INSERT INTO \"PUBLIC\".\"OWNERS\" (\"ID\", \"NAME\") VALUES (30, 'Cara')"
+        );
+    }
+
+    #[test]
+    fn a_pasted_block_is_refused_atomically_on_a_bad_value() {
+        let mut model = model();
+        let before = model.clone();
+        let error = model
+            .paste_cells(
+                0,
+                0,
+                &cells(&[&["10", "Ann Lee", "31"], &["abc", "Bob", "41"]]),
+            )
+            .unwrap_err();
+        assert!(error.contains("abc is not a whole number"), "{error}");
+        assert_eq!(model, before);
+    }
+
+    #[test]
+    fn a_pasted_block_refuses_existing_rows_of_a_table_without_a_key() {
+        let mut columns = owners();
+        columns[0].primary_key = false;
+        let mut model = DataModel::new(columns);
+        model.set_rows(vec![vec![
+            Value::Integer(1),
+            Value::Text("Ann".into()),
+            Value::Null,
+        ]]);
+        let before = model.clone();
+        assert_eq!(
+            model.paste_cells(0, 1, &cells(&[&["X"]])),
+            Err(NO_KEY.to_owned())
+        );
+        assert_eq!(model, before);
+
+        let row = model.add_row();
+        model
+            .paste_cells(row, 1, &cells(&[&["X"]]))
+            .expect("a new row takes text without a key");
+        assert_eq!(
+            model.row(row).and_then(|found| found.cell(1)),
+            Some(&Value::Text("X".into()))
+        );
+    }
+
+    #[test]
+    fn a_pasted_block_that_does_not_fit_or_covers_binary_is_refused() {
+        let mut model = model();
+        let before = model.clone();
+        let error = model.paste_cells(0, 2, &cells(&[&["1", "2"]])).unwrap_err();
+        assert!(error.contains("2 column(s)"), "{error}");
+        assert_eq!(model, before);
+
+        let mut columns = owners();
+        columns.push(column("PHOTO", ColumnKind::Binary, true, false));
+        let mut model = DataModel::new(columns);
+        model.set_rows(vec![vec![
+            Value::Integer(1),
+            Value::Text("Ann".into()),
+            Value::Integer(30),
+            Value::Null,
+        ]]);
+        let before = model.clone();
+        let error = model.paste_cells(0, 3, &cells(&[&["abc"]])).unwrap_err();
+        assert!(error.contains("binary"), "{error}");
+        assert_eq!(model, before);
+    }
+
+    #[test]
+    fn an_empty_pasted_cell_is_null_or_an_empty_string_and_a_new_key_stays_unset() {
+        let mut model = DataModel::new(vec![
+            column("ID", ColumnKind::Integer, false, true),
+            column("NAME", ColumnKind::Text, false, false),
+            column("NOTE", ColumnKind::Text, true, false),
+            column("AGE", ColumnKind::Integer, true, false),
+        ]);
+        model.set_rows(vec![vec![
+            Value::Integer(1),
+            Value::Text("Ann".into()),
+            Value::Text("n".into()),
+            Value::Integer(30),
+        ]]);
+        model.paste_cells(0, 1, &cells(&[&["", "", ""]])).unwrap();
+        let row = model.row(0).expect("the row is in the model");
+        assert_eq!(row.cell(1), Some(&Value::Text(String::new())));
+        assert_eq!(row.cell(2), Some(&Value::Null));
+        assert_eq!(row.cell(3), Some(&Value::Null));
+
+        let added = model.add_row();
+        model
+            .paste_cells(added, 0, &cells(&[&["", "Cara", "", ""]]))
+            .unwrap();
+        let row = model.row(added).expect("the new row is in the model");
+        assert_eq!(row.cell(0), None, "an empty key stays unset");
+        assert_eq!(row.cell(1), Some(&Value::Text("Cara".into())));
+        assert_eq!(row.cell(2), Some(&Value::Null));
+        assert_eq!(row.cell(3), Some(&Value::Null));
+
+        let mut columns = owners();
+        columns[2].nullable = false;
+        let mut model = DataModel::new(columns);
+        model.set_rows(vec![vec![
+            Value::Integer(1),
+            Value::Text("Ann".into()),
+            Value::Integer(30),
+        ]]);
+        let before = model.clone();
+        let error = model.paste_cells(0, 2, &cells(&[&[""]])).unwrap_err();
+        assert!(error.contains("does not allow NULL"), "{error}");
+        assert_eq!(model, before);
     }
 }

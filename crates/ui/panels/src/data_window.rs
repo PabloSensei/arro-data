@@ -219,6 +219,19 @@ pub(crate) fn install_data(
             panel.update(cx, |panel, cx| panel.show_datagrip_import(window, cx));
         },
     );
+    workspace.register_command(
+        database_panel::DATAGRIP_SOURCES_COMMAND,
+        "Import DataGrip Data Sources…",
+        |_, window, cx| {
+            let Some(panel) = cx
+                .try_global::<database_panel::ActiveDatabase>()
+                .map(|active| active.0.clone())
+            else {
+                return;
+            };
+            panel.update(cx, |panel, cx| panel.show_datagrip_sources(window, cx));
+        },
+    );
     if let Some(roots) = cx
         .try_global::<DataGripRoots>()
         .map(|roots| roots.0.clone())
