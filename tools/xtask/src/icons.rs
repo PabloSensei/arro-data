@@ -493,6 +493,15 @@ const ICONS: &[Icon] = &[
         paint: Paint::Main,
     },
     Icon {
+        name: "general/redo",
+        size: 16,
+        shape: Shape::Lucide {
+            name: "redo",
+            tint: false,
+        },
+        paint: Paint::Main,
+    },
+    Icon {
         name: "general/regex",
         size: 16,
         shape: Shape::Lucide {
@@ -542,6 +551,15 @@ const ICONS: &[Icon] = &[
         size: 16,
         shape: Shape::Lucide {
             name: "eye",
+            tint: false,
+        },
+        paint: Paint::Main,
+    },
+    Icon {
+        name: "general/undo",
+        size: 16,
+        shape: Shape::Lucide {
+            name: "undo",
             tint: false,
         },
         paint: Paint::Main,

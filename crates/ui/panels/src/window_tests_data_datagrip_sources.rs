@@ -10,6 +10,7 @@
 
 #![cfg_attr(not(windows), allow(dead_code, unused_imports))]
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 
@@ -19,6 +20,7 @@ use ui_kit::gpui;
 use ui_kit::gpui::{TestAppContext, WindowHandle};
 use workspace::Workspace;
 
+use crate::data_window::DataGripRoots;
 use crate::database_datagrip::DataGripImportModal;
 use crate::database_datagrip_sources::DataGripSourcesModal;
 use crate::database_panel::{ActiveDatabase, DatabasePanel};
@@ -456,5 +458,223 @@ fn a_console_without_a_mapping_still_targets_the_source_with_its_name(cx: &mut T
             .join("console")
             .join("other")
             .exists()
+    );
+}
+
+/// A DataGrip configuration folder with one PostgreSQL connection.
+fn notice_fixture(name: &str, uuid: &str, source_name: &str, url: &str) -> TempDir {
+    let directory = TempDir::new(name);
+    write(
+        &directory.path().join("options").join("dataSources.xml"),
+        &format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <application>\n\
+             <component name=\"DataSourceManagerImpl\">\n\
+             <data-source source=\"LOCAL\" name=\"{source_name}\" uuid=\"{uuid}\">\n\
+               <driver-ref>postgresql</driver-ref>\n\
+               <jdbc-url>{url}</jdbc-url>\n\
+               <user-name>shop_user</user-name>\n\
+             </data-source>\n\
+             </component>\n\
+             </application>\n"
+        ),
+    );
+    directory
+}
+
+#[gpui::test]
+fn pending_datagrip_sources_offer_a_notice_and_the_import_clears_it(cx: &mut TestAppContext) {
+    let data = notice_fixture(
+        "data-datagrip-source-notice-root",
+        UUID,
+        "Shop DB",
+        "jdbc:postgresql://localhost:5432/shop",
+    );
+    let state = TempDir::new("data-datagrip-source-notice-state");
+    let window = open(cx, state.path());
+    let panel = panel(cx);
+    let roots = vec![data.path().to_path_buf()];
+    panel.update(cx, |panel, cx| {
+        panel.check_datagrip_consoles(roots.clone(), cx);
+    });
+    draw(cx, window);
+
+    let (title, text) = window
+        .read_with(cx, |workspace, _| workspace.last_notification())
+        .unwrap()
+        .expect("the DataGrip data sources have a notice");
+    assert_eq!(title, "DataGrip data sources");
+    assert_eq!(text, "Found 1 DataGrip data source(s) to import.");
+    let buttons: Vec<String> = window
+        .read_with(cx, |workspace, _| workspace.last_notification_buttons())
+        .unwrap()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(buttons, ["Import…"]);
+
+    run_command(cx, window, "database.import_datagrip_sources");
+    assert!(
+        sources_modal_of(cx, window).is_some(),
+        "the command opens the Import DataGrip Data Sources window"
+    );
+    press(cx, window, "escape");
+    draw(cx, window);
+    assert!(sources_modal_of(cx, window).is_none());
+
+    click(cx, window, "notification-action");
+    draw(cx, window);
+    let modal = sources_modal_of(cx, window)
+        .expect("the notice button opens the Import DataGrip Data Sources window");
+    assert_eq!(
+        modal.read_with(cx, |modal, _| modal.names_for_test()),
+        ["Shop DB"]
+    );
+    click(cx, window, "datagrip-sources-import");
+    cx.run_until_parked();
+    draw(cx, window);
+    assert!(sources_modal_of(cx, window).is_none());
+
+    let sources = panel.read_with(cx, |panel, _| panel.sources());
+    let shop = sources
+        .iter()
+        .find(|source| source.name == "Shop DB")
+        .expect("the DataGrip source was added");
+    assert_eq!(shop.kind, DriverKind::PostgreSql);
+    assert_eq!(shop.url, "jdbc:postgresql://localhost:5432/shop");
+    assert_eq!(shop.user, "shop_user");
+    let imported = database::datagrip::imported_sources(state.path());
+    assert_eq!(
+        imported.get(UUID).map(String::as_str),
+        Some(shop.id.as_str())
+    );
+
+    let serial = window
+        .read_with(cx, |workspace, _| workspace.notification_serial())
+        .unwrap();
+    panel.update(cx, |panel, cx| {
+        panel.check_datagrip_consoles(roots, cx);
+    });
+    draw(cx, window);
+    assert_eq!(
+        window
+            .read_with(cx, |workspace, _| workspace.notification_serial())
+            .unwrap(),
+        serial,
+        "a repeat check with no pending source shows no notice"
+    );
+}
+
+#[gpui::test]
+fn an_existing_source_takes_the_datagrip_mapping_without_a_notice(cx: &mut TestAppContext) {
+    let url = "jdbc:postgresql://localhost:5432/existing";
+    let data = notice_fixture(
+        "data-datagrip-source-existing-root",
+        EXISTING_UUID,
+        "Already Here",
+        url,
+    );
+    let state = TempDir::new("data-datagrip-source-existing-state");
+    let window = open(cx, state.path());
+    let panel = panel(cx);
+    panel.update(cx, |panel, cx| {
+        panel.sources_for_test(
+            vec![source("existing", "Existing", DriverKind::PostgreSql, url)],
+            cx,
+        );
+    });
+    draw(cx, window);
+    let serial = window
+        .read_with(cx, |workspace, _| workspace.notification_serial())
+        .unwrap();
+    let roots = vec![data.path().to_path_buf()];
+    panel.update(cx, |panel, cx| {
+        panel.check_datagrip_consoles(roots, cx);
+    });
+    draw(cx, window);
+    assert_eq!(
+        window
+            .read_with(cx, |workspace, _| workspace.notification_serial())
+            .unwrap(),
+        serial,
+        "a source that matches an existing one shows no notice"
+    );
+    let imported = database::datagrip::imported_sources(state.path());
+    assert_eq!(
+        imported.get(EXISTING_UUID).map(String::as_str),
+        Some("existing"),
+        "the matching DataGrip source records its mapping"
+    );
+    let existing_ids: HashSet<String> = ["existing".to_owned()].into_iter().collect();
+    assert_eq!(
+        database::datagrip::mapped_source_for_console(
+            state.path(),
+            &format!("{EXISTING_UUID}/console.sql"),
+            &existing_ids,
+        ),
+        Some(SourceId::new("existing"))
+    );
+}
+
+#[gpui::test]
+fn startup_waits_for_saved_sources_before_offering_datagrip_sources(cx: &mut TestAppContext) {
+    let existing_url = "jdbc:postgresql://localhost:5432/existing";
+    let data = TempDir::new("data-datagrip-source-startup-root");
+    write(
+        &data.path().join("options").join("dataSources.xml"),
+        &format!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+             <application>\n\
+             <data-source source=\"LOCAL\" name=\"Already Here\" uuid=\"{EXISTING_UUID}\">\n\
+               <driver-ref>postgresql</driver-ref>\n\
+               <jdbc-url>{existing_url}</jdbc-url>\n\
+             </data-source>\n\
+             <data-source source=\"LOCAL\" name=\"New One\" uuid=\"{SECOND_UUID}\">\n\
+               <driver-ref>postgresql</driver-ref>\n\
+               <jdbc-url>jdbc:postgresql://localhost:5432/new</jdbc-url>\n\
+             </data-source>\n\
+             </application>\n"
+        ),
+    );
+    let state = TempDir::new("data-datagrip-source-startup-state");
+    SourceStore {
+        sources: vec![source(
+            "existing",
+            "Existing",
+            DriverKind::PostgreSql,
+            existing_url,
+        )],
+        tree_width: None,
+    }
+    .save(state.path())
+    .unwrap();
+    cx.update(|cx| cx.set_global(DataGripRoots(vec![data.path().to_path_buf()])));
+    let window = open(cx, state.path());
+    wait_for(cx, "the DataGrip data sources notice", |cx| {
+        window
+            .read_with(cx, |workspace, _| {
+                workspace
+                    .last_notification()
+                    .is_some_and(|(title, _)| title == "DataGrip data sources")
+            })
+            .unwrap()
+    });
+    let (_, text) = window
+        .read_with(cx, |workspace, _| workspace.last_notification())
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        text, "Found 1 DataGrip data source(s) to import.",
+        "the check runs after the saved project sources load, so only the new source counts"
+    );
+    let imported = database::datagrip::imported_sources(state.path());
+    assert_eq!(
+        imported.get(EXISTING_UUID).map(String::as_str),
+        Some("existing"),
+        "the saved source matching a DataGrip source gets its mapping at startup"
+    );
+    assert!(
+        !imported.contains_key(SECOND_UUID),
+        "the new source stays pending until the user imports it"
     );
 }

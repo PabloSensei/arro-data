@@ -16,11 +16,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use ::base::Cancel;
 use database::{
     Column, Command, DataGripConsole, DataGripSource, Dialect, DownloadProgress, Driver,
-    DriverKind, Event, ExecutionScope, ExplainNode, ExplainPlan, ExportFormat, Exporter,
-    HistoryEntry, HistoryStore, Index, Launch, MAX_RESULT_BYTES, MAX_RESULT_ROWS, ObjectEntry,
-    ObjectKind, Param, PasswordStore, QuickDocTarget, ResultSet, Secret, Session, Source,
-    SourceColor, SourceId, SourceSafety, SourceSafetyStore, SourceStore, Suggestion, Support,
-    Table, TableKind, TableRef, Value, asked_parameters, bind_parameters,
+    DriverKind, Event, ExecutionScope, ExecutionScopeKind, ExplainNode, ExplainPlan, ExportFormat,
+    Exporter, HistoryEntry, HistoryStore, Index, Launch, MAX_RESULT_BYTES, MAX_RESULT_ROWS,
+    ObjectEntry, ObjectKind, Param, PasswordStore, QuickDocTarget, ResultSet, Secret, Session,
+    Source, SourceColor, SourceId, SourceSafety, SourceSafetyStore, SourceStore, Suggestion,
+    Support, Table, TableKind, TableRef, Value, asked_parameters, bind_parameters,
 };
 use editor_view::{EditorView, ExtraTemplates, FileBar, RunFiles};
 use lang_api::{
@@ -1057,7 +1057,7 @@ fn probe_with_helper(
 pub struct DatabasePanel {
     workspace: WeakEntity<Workspace>,
     state_dir: PathBuf,
-    /// The DataGrip configuration folders the window checks for consoles.
+    /// The DataGrip configuration folders the window checks for consoles and sources.
     datagrip_roots: Vec<PathBuf>,
     /// The DataGrip consoles that wait to be imported.
     datagrip_consoles: Vec<DataGripConsole>,
@@ -2958,6 +2958,7 @@ impl DatabasePanel {
                     this.selected = this.sources.first().map(|source| source.id.clone());
                 }
                 this.sources_loaded = true;
+                this.start_datagrip_sources_check(cx);
                 cx.notify();
             })
             .ok();
@@ -3139,26 +3140,77 @@ impl DatabasePanel {
     }
 
     /// Reads the DataGrip consoles that wait to be imported, saves the list and offers the
-    /// Import window in a notice when at least one console has queries.
+    /// Import window in a notice when at least one console has queries. Also checks the
+    /// DataGrip data sources when the project sources have loaded.
     #[allow(dead_code)]
     pub(crate) fn check_datagrip_consoles(&mut self, roots: Vec<PathBuf>, cx: &mut Context<Self>) {
         let consoles = database::datagrip::pending_consoles(&roots, &self.state_dir);
-        self.datagrip_roots = roots;
+        self.datagrip_roots = roots.clone();
         self.set_datagrip_consoles(consoles, cx);
+        self.check_datagrip_sources(&roots, cx);
+    }
+
+    /// Checks the DataGrip data sources against the current sources of the project,
+    /// records the mappings of the ones the project already has and offers the Import
+    /// window in a notice when at least one source is pending.
+    fn check_datagrip_sources(&mut self, roots: &[PathBuf], cx: &mut Context<Self>) {
+        let _ = database::datagrip::map_existing_sources(roots, &self.state_dir, &self.sources);
+        let pending = database::datagrip::pending_sources(roots, &self.state_dir, &self.sources);
+        self.set_datagrip_sources(pending.len(), cx);
+    }
+
+    /// Runs [`Self::check_datagrip_sources`] away from the thread of the window, so a slow
+    /// disk never holds the window. Before the project sources load, the check waits until
+    /// they arrive.
+    fn start_datagrip_sources_check(&mut self, cx: &mut Context<Self>) {
+        if !self.sources_loaded || self.scripted.is_some() || self.datagrip_roots.is_empty() {
+            return;
+        }
+        let roots = self.datagrip_roots.clone();
+        let expected_roots = roots.clone();
+        let state_dir = self.state_dir.clone();
+        let existing = self.sources.clone();
+        let job = cx.background_executor().spawn(async move {
+            let _ = database::datagrip::map_existing_sources(&roots, &state_dir, &existing);
+            database::datagrip::pending_sources(&roots, &state_dir, &existing).len()
+        });
+        cx.spawn(async move |this, cx| {
+            let found = job.await;
+            this.update(cx, |panel, cx| {
+                if panel.datagrip_roots == expected_roots && panel.scripted.is_none() {
+                    panel.set_datagrip_sources(found, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Runs [`Self::check_datagrip_consoles`] away from the thread of the window, so a slow
-    /// disk never holds the window.
+    /// disk never holds the window. The data sources are checked once the project sources
+    /// have loaded, so a notice never counts them before they arrive.
     pub(crate) fn start_datagrip_check(&mut self, roots: Vec<PathBuf>, cx: &mut Context<Self>) {
         self.datagrip_roots = roots.clone();
         let state_dir = self.state_dir.clone();
-        let job = cx
-            .background_executor()
-            .spawn(async move { database::datagrip::pending_consoles(&roots, &state_dir) });
+        let existing =
+            (self.sources_loaded && self.scripted.is_none()).then(|| self.sources.clone());
+        let job = cx.background_executor().spawn(async move {
+            let consoles = database::datagrip::pending_consoles(&roots, &state_dir);
+            let sources = existing.map(|existing| {
+                let _ = database::datagrip::map_existing_sources(&roots, &state_dir, &existing);
+                database::datagrip::pending_sources(&roots, &state_dir, &existing).len()
+            });
+            (consoles, sources)
+        });
         cx.spawn(async move |this, cx| {
-            let consoles = job.await;
+            let (consoles, sources) = job.await;
             this.update(cx, |panel, cx| {
                 panel.set_datagrip_consoles(consoles, cx);
+                if let Some(found) = sources
+                    && panel.scripted.is_none()
+                {
+                    panel.set_datagrip_sources(found, cx);
+                }
             })
             .ok();
         })
@@ -3177,6 +3229,25 @@ impl DatabasePanel {
                     format!("Found {found} DataGrip console(s) with queries."),
                     "Import…",
                     DATAGRIP_IMPORT_COMMAND,
+                    cx,
+                );
+            });
+        }
+        cx.notify();
+    }
+
+    /// Shows the notice that found DataGrip data sources wait to be imported, when there
+    /// are any.
+    fn set_datagrip_sources(&mut self, found: usize, cx: &mut Context<Self>) {
+        if found > 0
+            && let Some(workspace) = self.workspace.upgrade()
+        {
+            workspace.update(cx, |workspace, cx| {
+                workspace.notify_user_with_command(
+                    "DataGrip data sources",
+                    format!("Found {found} DataGrip data source(s) to import."),
+                    "Import…",
+                    DATAGRIP_SOURCES_COMMAND,
                     cx,
                 );
             });
@@ -3223,6 +3294,11 @@ impl DatabasePanel {
         if let Some(handle) = window.window_handle().downcast::<Workspace>() {
             self.window = Some(handle);
         }
+        let _ = database::datagrip::map_existing_sources(
+            &self.datagrip_roots,
+            &self.state_dir,
+            &self.sources,
+        );
         let sources = database::datagrip::pending_sources(
             &self.datagrip_roots,
             &self.state_dir,
@@ -3248,6 +3324,11 @@ impl DatabasePanel {
         chosen: Vec<DataGripSource>,
         cx: &mut Context<Self>,
     ) -> usize {
+        let _ = database::datagrip::map_existing_sources(
+            &self.datagrip_roots,
+            &self.state_dir,
+            &self.sources,
+        );
         let mut added = 0usize;
         let mut mappings: Vec<(String, SourceId)> = Vec::new();
         for source in chosen {
@@ -5955,20 +6036,28 @@ impl DatabasePanel {
             self.record_console_history(&path, &text);
         }
         let database = self.console_database_of(&path);
+        let ask = cx
+            .try_global::<Settings>()
+            .is_none_or(|settings| settings.sql_execute_choose);
         match sql_execution(&path, view.as_ref(), cx) {
             SqlExecution::Empty => {}
             SqlExecution::Run(text) => {
                 let rows = self.effective_console_rows(cx);
                 self.run_sql_in(source, database, text, rows, cx);
             }
-            // A window that is gone cannot ask: the statement under the caret runs, as it
-            // did before the window asked.
-            SqlExecution::Choose(candidates, _) if self.window.is_none() => {
-                let Some(first) = candidates.into_iter().next().map(|scope| scope.sql) else {
+            // A window that is gone cannot ask, and the setting can turn the question off:
+            // the statement at the caret runs, else the first part the caret offers.
+            SqlExecution::Choose(candidates, _) if self.window.is_none() || !ask => {
+                let Some(scope) = candidates
+                    .iter()
+                    .find(|scope| scope.kind == ExecutionScopeKind::Statement)
+                    .or_else(|| candidates.first())
+                    .map(|scope| scope.sql.clone())
+                else {
                     return;
                 };
                 let rows = self.effective_console_rows(cx);
-                self.run_sql_in(source, database, first, rows, cx);
+                self.run_sql_in(source, database, scope, rows, cx);
             }
             SqlExecution::Choose(candidates, text) => {
                 let panel = cx.entity();

@@ -353,6 +353,8 @@ pub enum SettingField {
     SqlKeywordCase,
     /// Whether Run SQL Script stops at the first statement that fails.
     SqlScriptStopOnError,
+    /// Whether Ctrl+Enter asks which statement of a SQL console or script to run.
+    SqlExecuteChoose,
     /// Whether Ask AI, Fix with AI and Explain with AI are offered.
     AiEnabled,
     /// Whether the project tree shows chains of folders with one subfolder each as one row.
@@ -1151,6 +1153,14 @@ pub const SETTINGS: &[Setting] = &[
         keywords: "sql script run error stop continue statement database",
     },
     Setting {
+        id: "sql_execute_choose",
+        title: "Ask which statement to run on Ctrl+Enter",
+        page: SettingsPage::Database,
+        kind: SettingKind::Toggle,
+        field: SettingField::SqlExecuteChoose,
+        keywords: "sql execute statement chooser console database ctrl enter run caret subquery script",
+    },
+    Setting {
         id: "ai_enabled",
         title: "Enable AI features",
         page: SettingsPage::ToolsAi,
@@ -1558,6 +1568,7 @@ pub fn value(settings: &Settings, id: &str) -> Option<bool> {
         }
         SettingField::BuildToolsSkipCodeChecks => Some(settings.build_tools.skip_code_checks),
         SettingField::SqlScriptStopOnError => Some(settings.sql_script_stop_on_error),
+        SettingField::SqlExecuteChoose => Some(settings.sql_execute_choose),
         SettingField::DownloadSourcesAutomatically => Some(settings.download_sources_automatically),
         SettingField::CheckDependencyUpdates => Some(settings.check_dependency_updates),
         SettingField::GitAutoUpdateOnReject => Some(settings.git_auto_update_on_reject),
@@ -1733,6 +1744,9 @@ pub fn toggle(settings: &mut Settings, id: &str) -> bool {
         }
         Some(SettingField::SqlScriptStopOnError) => {
             settings.sql_script_stop_on_error = !settings.sql_script_stop_on_error;
+        }
+        Some(SettingField::SqlExecuteChoose) => {
+            settings.sql_execute_choose = !settings.sql_execute_choose;
         }
         Some(SettingField::AiEnabled) => settings.ai_enabled = !settings.ai_enabled,
         Some(SettingField::ProjectCompactMiddlePackages) => {
@@ -2616,5 +2630,26 @@ mod tests {
             workspace::MAX_SQL_RESULT_ROWS,
             "the number stays in its upper limit"
         );
+    }
+
+    #[test]
+    fn the_sql_execute_choose_setting_reads_and_toggles_the_chooser() {
+        let mut settings = Settings::default();
+        let setting = find("sql_execute_choose").expect("the chooser switch is a setting");
+        assert_eq!(setting.page, super::SettingsPage::Database);
+        assert_eq!(setting.kind, SettingKind::Toggle);
+        assert_eq!(setting.title, "Ask which statement to run on Ctrl+Enter");
+        assert!(
+            search("sql execute statement chooser", 10)
+                .iter()
+                .any(|found| found.id == "sql_execute_choose"),
+            "the switch is found by its words"
+        );
+        assert_eq!(value(&settings, "sql_execute_choose"), Some(true));
+        assert!(toggle(&mut settings, "sql_execute_choose"));
+        assert!(!settings.sql_execute_choose);
+        assert_eq!(value(&settings, "sql_execute_choose"), Some(false));
+        assert!(toggle(&mut settings, "sql_execute_choose"));
+        assert!(settings.sql_execute_choose);
     }
 }

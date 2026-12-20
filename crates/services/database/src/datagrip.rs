@@ -632,6 +632,52 @@ pub fn record_imported_sources(
     save_map(&sources_file(state_dir), &store)
 }
 
+/// Records the mappings of the DataGrip sources that match a source of the project by
+/// product and address, when no mapping to a live source exists yet. Returns how many
+/// mappings were written.
+pub fn map_existing_sources(
+    roots: &[PathBuf],
+    state_dir: &Path,
+    existing: &[Source],
+) -> io::Result<usize> {
+    let discovered = discover_sources(roots);
+    let mut imported = imported_sources(state_dir);
+    map_existing_in(&discovered, state_dir, existing, &mut imported)
+}
+
+fn map_existing_in(
+    discovered: &[DataGripSource],
+    state_dir: &Path,
+    existing: &[Source],
+    imported: &mut BTreeMap<String, String>,
+) -> io::Result<usize> {
+    let mut mappings = Vec::new();
+    for source in discovered {
+        if let Some(mapped) = imported.get(&source.id)
+            && existing
+                .iter()
+                .any(|known| known.id.as_str() == mapped.as_str())
+        {
+            continue;
+        }
+        let Some(known) = existing
+            .iter()
+            .find(|known| known.kind == source.kind && known.url.trim() == source.url.trim())
+        else {
+            continue;
+        };
+        if imported.get(&source.id).map(String::as_str) != Some(known.id.as_str()) {
+            mappings.push((source.id.clone(), known.id.clone()));
+            imported.insert(source.id.clone(), known.id.as_str().to_owned());
+        }
+    }
+    let mapped = mappings.len();
+    if !mappings.is_empty() {
+        record_imported_sources(state_dir, &mappings)?;
+    }
+    Ok(mapped)
+}
+
 /// The DataGrip sources that the project does not have yet: ones whose mapping points to a
 /// source that still exists and ones with the same product and address as an existing
 /// source are left out. A source that matches an existing one by product and address gets
@@ -641,29 +687,19 @@ pub fn pending_sources(
     state_dir: &Path,
     existing: &[Source],
 ) -> Vec<DataGripSource> {
+    let discovered = discover_sources(roots);
     let mut imported = imported_sources(state_dir);
-    let mut pending = Vec::new();
-    for source in discover_sources(roots) {
-        if let Some(mapped) = imported.get(&source.id)
-            && existing
-                .iter()
-                .any(|known| known.id.as_str() == mapped.as_str())
-        {
-            continue;
-        }
-        if let Some(known) = existing
-            .iter()
-            .find(|known| known.kind == source.kind && known.url.trim() == source.url.trim())
-        {
-            if imported.get(&source.id).map(String::as_str) != Some(known.id.as_str()) {
-                let _ = record_imported_source(state_dir, &source.id, &known.id);
-                imported.insert(source.id.clone(), known.id.as_str().to_owned());
-            }
-            continue;
-        }
-        pending.push(source);
-    }
-    pending
+    let _ = map_existing_in(&discovered, state_dir, existing, &mut imported);
+    discovered
+        .into_iter()
+        .filter(|source| {
+            !imported.get(&source.id).is_some_and(|mapped| {
+                existing
+                    .iter()
+                    .any(|known| known.id.as_str() == mapped.as_str())
+            })
+        })
+        .collect()
 }
 
 /// The first part of a console id: the id of the DataGrip source its folder names.
@@ -1312,6 +1348,58 @@ mod tests {
         );
         assert!(!imported.contains_key(THIRD_UUID));
         assert!(pending_sources(&roots, state.path(), &[]).len() == 3);
+    }
+
+    #[test]
+    fn map_existing_sources_records_matches_and_leaves_other_urls_pending() {
+        let directory = TempDir::new("database-datagrip-map-existing");
+        let state = TempDir::new("database-datagrip-map-existing-state");
+        write(
+            &directory.path().join("options").join("dataSources.xml"),
+            &format!(
+                "<application>\n\
+                 <data-source name=\"Existing\" uuid=\"{UUID}\">\n\
+                   <driver-ref>postgresql</driver-ref>\n\
+                   <jdbc-url>jdbc:postgresql://localhost:5432/existing</jdbc-url>\n\
+                 </data-source>\n\
+                 <data-source name=\"Other\" uuid=\"{SECOND_UUID}\">\n\
+                   <driver-ref>postgresql</driver-ref>\n\
+                   <jdbc-url>jdbc:postgresql://localhost:5432/other</jdbc-url>\n\
+                 </data-source>\n\
+                 </application>\n"
+            ),
+        );
+        let existing = vec![source(
+            "existing",
+            "Existing",
+            DriverKind::PostgreSql,
+            "jdbc:postgresql://localhost:5432/existing",
+        )];
+        let roots = vec![directory.path().to_path_buf()];
+        assert_eq!(
+            map_existing_sources(&roots, state.path(), &existing).unwrap(),
+            1
+        );
+        assert_eq!(
+            map_existing_sources(&roots, state.path(), &existing).unwrap(),
+            0
+        );
+        let imported = imported_sources(state.path());
+        assert_eq!(imported.get(UUID).map(String::as_str), Some("existing"));
+        assert!(!imported.contains_key(SECOND_UUID));
+        let pending = pending_sources(&roots, state.path(), &existing);
+        assert_eq!(
+            pending
+                .iter()
+                .map(|source| source.id.as_str())
+                .collect::<Vec<_>>(),
+            vec![SECOND_UUID]
+        );
+        let existing_ids: HashSet<String> = ["existing".to_owned()].into_iter().collect();
+        assert_eq!(
+            mapped_source_for_console(state.path(), &format!("{UUID}/console.sql"), &existing_ids),
+            Some(SourceId::new("existing"))
+        );
     }
 
     #[test]

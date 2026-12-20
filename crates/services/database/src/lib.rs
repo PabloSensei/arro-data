@@ -178,7 +178,7 @@ mod bookmarks;
 pub use bookmarks::{BookmarkStore, SavedQuery};
 pub use datagrip::{
     DataGripConsole, DataGripSource, default_roots, discover_consoles, discover_sources,
-    import_consoles, imported_ids, imported_sources, mapped_source_for_console, pending_consoles,
-    pending_sources, record_imported_source, record_imported_sources, source_id_of_console,
-    source_key_of_console,
+    import_consoles, imported_ids, imported_sources, map_existing_sources,
+    mapped_source_for_console, pending_consoles, pending_sources, record_imported_source,
+    record_imported_sources, source_id_of_console, source_key_of_console,
 };

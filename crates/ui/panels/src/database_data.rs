@@ -50,6 +50,8 @@ const NULL_VALUE: Value = Value::Null;
 const HEADER_GROUP: &str = "database-data-head";
 /// What a table without a primary or unique key cannot do, in the hint above the grid.
 const NO_KEY_HINT: &str = "The table has no key, so a row cannot be told apart";
+/// How many edits the grid keeps for Undo and Redo.
+const HISTORY_LIMIT: usize = 100;
 
 /// A question that stands over the tab before it closes or before Submit takes the work of
 /// the console with it.
@@ -298,6 +300,9 @@ pub struct DatabaseDataView {
     /// The columns that tell a row apart, from the schema of the table.
     key: Vec<usize>,
     model: DataModel,
+    /// The models before the edits, oldest first, and the ones Undo took back.
+    undo_stack: Vec<DataModel>,
+    redo_stack: Vec<DataModel>,
     total: Option<u64>,
     filter: TextField,
     filter_active: bool,
@@ -375,6 +380,8 @@ impl DatabaseDataView {
             source,
             database: None,
             model: DataModel::with_key(table.columns.clone(), key.clone()),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             key,
             table,
             dialect,
@@ -608,6 +615,18 @@ impl DatabaseDataView {
         self.selection_stats()
     }
 
+    /// Whether Undo has a step to take back, for the window tests.
+    #[cfg(all(test, windows))]
+    pub(crate) fn can_undo_for_test(&self) -> bool {
+        self.can_undo()
+    }
+
+    /// Whether Redo has a step to repeat, for the window tests.
+    #[cfg(all(test, windows))]
+    pub(crate) fn can_redo_for_test(&self) -> bool {
+        self.can_redo()
+    }
+
     /// The number that the row at `row` shows, for the window tests.
     #[cfg(test)]
     pub(crate) fn number_for_test(&self, row: usize) -> usize {
@@ -679,6 +698,7 @@ impl DatabaseDataView {
         }
         self.pending_goto_row = None;
         self.pending_goto_column = None;
+        self.clear_history();
         let query = self.page_query();
         self.rows_buffer.clear();
         self.error = None;
@@ -758,6 +778,7 @@ impl DatabaseDataView {
                     self.columns = columns.clone();
                     if self.model.columns().is_empty() {
                         self.model = DataModel::with_key(columns, self.key.clone());
+                        self.clear_history();
                     }
                 }
             }
@@ -869,6 +890,7 @@ impl DatabaseDataView {
     fn page_read(&mut self, cx: &mut Context<Self>) {
         let rows = self.align_rows();
         self.model.set_rows(rows);
+        self.clear_history();
         self.selected = None;
         self.rects.clear();
         self.error = None;
@@ -1103,6 +1125,7 @@ impl DatabaseDataView {
         self.status = Some("The changes are saved.".to_owned());
         // The rows are the table's now: the next page replaces them without a question.
         self.model.revert();
+        self.clear_history();
         self.error = None;
         self.reload_after_commit = !closing;
         // The console goes back to the mode it had, rather than to auto-commit: a user who
@@ -1175,6 +1198,122 @@ impl DatabaseDataView {
         true
     }
 
+    fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    fn clear_history(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+    }
+
+    /// Keeps `before` as the step that Undo takes back when the edit changed the model. An
+    /// edit that left the model as it was adds no step and keeps Redo.
+    fn remember_change(&mut self, before: DataModel) {
+        if self.model == before {
+            return;
+        }
+        if self.undo_stack.len() >= HISTORY_LIMIT {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(before);
+        self.redo_stack.clear();
+    }
+
+    fn undo(&mut self, cx: &mut Context<Self>) {
+        if self.busy(cx) {
+            return;
+        }
+        if self.editing.is_some() || self.is_read_only() {
+            return;
+        }
+        let Some(previous) = self.undo_stack.pop() else {
+            return;
+        };
+        let current = std::mem::replace(&mut self.model, previous);
+        if self.redo_stack.len() >= HISTORY_LIMIT {
+            self.redo_stack.remove(0);
+        }
+        self.redo_stack.push(current);
+        self.after_history_step("Undone.", cx);
+    }
+
+    fn redo(&mut self, cx: &mut Context<Self>) {
+        if self.busy(cx) {
+            return;
+        }
+        if self.editing.is_some() || self.is_read_only() {
+            return;
+        }
+        let Some(next) = self.redo_stack.pop() else {
+            return;
+        };
+        let current = std::mem::replace(&mut self.model, next);
+        if self.undo_stack.len() >= HISTORY_LIMIT {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(current);
+        self.after_history_step("Redone.", cx);
+    }
+
+    /// Brings the view back to the model that Undo or Redo restored: the selection stays
+    /// on the cells the model still has, the error clears and the value editor follows.
+    fn after_history_step(&mut self, message: &'static str, cx: &mut Context<Self>) {
+        self.error = None;
+        self.status = Some(message.to_owned());
+        self.drag = None;
+        self.clamp_selection();
+        if self.value_editor_open {
+            self.value_editor_cell = None;
+            self.refresh_value_editor();
+        }
+        cx.notify();
+    }
+
+    fn clamp_selection(&mut self) {
+        let rows = self.model.row_count();
+        let columns = self.model.columns().len();
+        if rows == 0 || columns == 0 {
+            self.selected = None;
+            self.anchor = None;
+            self.rects.clear();
+            self.drag = None;
+            return;
+        }
+        let clamp = |(row, column): (usize, usize)| (row.min(rows - 1), column.min(columns - 1));
+        self.selected = self.selected.map(clamp);
+        self.anchor = self.anchor.map(clamp);
+        for span in &mut self.rects {
+            span.top = span.top.min(rows - 1);
+            span.bottom = span.bottom.min(rows - 1);
+            span.left = span.left.min(columns - 1);
+            span.right = span.right.min(columns - 1);
+        }
+        if self.rects.is_empty()
+            && let Some(cell) = self.selected
+        {
+            self.rects = vec![Span::new(Pick::Cells, cell, cell)];
+        }
+    }
+
+    fn revert_all(&mut self, cx: &mut Context<Self>) {
+        if self.busy(cx) {
+            return;
+        }
+        let before = self.model.clone();
+        self.model.revert();
+        self.remember_change(before);
+        self.clamp_selection();
+        self.submit = None;
+        self.error = None;
+        self.status = Some("The changes are reverted.".to_owned());
+        cx.notify();
+    }
+
     fn set_null(&mut self, cx: &mut Context<Self>) {
         if self.busy(cx) {
             return;
@@ -1196,8 +1335,12 @@ impl DatabaseDataView {
             cx.notify();
             return;
         }
+        let before = self.model.clone();
         match self.model.set_null(row, column) {
-            Ok(()) => self.error = None,
+            Ok(()) => {
+                self.remember_change(before);
+                self.error = None;
+            }
             Err(text) => self.error = Some(text),
         }
         cx.notify();
@@ -1279,8 +1422,10 @@ impl DatabaseDataView {
             cx.notify();
             return;
         }
+        let before = self.model.clone();
         match self.model.paste_cells(row, column, &block) {
             Ok(()) => {
+                self.remember_change(before);
                 let end = (row + block.len() - 1, column + width - 1);
                 self.anchor = Some((row, column));
                 self.selected = Some(end);
@@ -1311,7 +1456,9 @@ impl DatabaseDataView {
             cx.notify();
             return;
         }
+        let before = self.model.clone();
         let row = self.model.add_row();
+        self.remember_change(before);
         self.select_cell(row, 0);
         self.scroll.scroll_to_item(row, ScrollStrategy::Bottom);
         cx.notify();
@@ -1331,9 +1478,11 @@ impl DatabaseDataView {
         let Some((row, _)) = self.selected else {
             return;
         };
+        let before = self.model.clone();
         let Some(at) = self.model.clone_row(row) else {
             return;
         };
+        self.remember_change(before);
         self.select_cell(at, 0);
         self.scroll.scroll_to_item(at, ScrollStrategy::Nearest);
         self.error = None;
@@ -1792,7 +1941,9 @@ impl DatabaseDataView {
             cx.notify();
             return;
         }
+        let before = self.model.clone();
         self.model.delete_row(row);
+        self.remember_change(before);
         let rows = self.model.row_count();
         self.selected = (rows > 0).then(|| ((row).min(rows - 1), 0));
         self.anchor = self.selected;
@@ -1855,11 +2006,13 @@ impl DatabaseDataView {
         let Some(editing) = self.editing.take() else {
             return;
         };
+        let before = self.model.clone();
         match self
             .model
             .set_text(editing.row, editing.column, &editing.field.text)
         {
             Ok(()) => {
+                self.remember_change(before);
                 self.error = None;
                 self.selected = Some((editing.row, editing.column));
             }
@@ -2420,11 +2573,13 @@ impl DatabaseDataView {
             cx.notify();
             return;
         }
+        let before = self.model.clone();
         match self
             .model
             .set_text(row, column, &self.value_editor_field.text)
         {
             Ok(()) => {
+                self.remember_change(before);
                 self.error = None;
                 self.status = Some("The value is in the cell; Submit saves it.".to_owned());
             }
@@ -2563,6 +2718,14 @@ impl DatabaseDataView {
             ("n", true, true) => self.set_null(cx),
             ("c", true, _) => self.copy(cx),
             ("v", true, false) => self.paste(cx),
+            ("z", true, false) => {
+                if shift {
+                    self.redo(cx);
+                } else {
+                    self.undo(cx);
+                }
+            }
+            ("y", true, false) => self.redo(cx),
             ("a", true, false) => self.select_all(cx),
             ("enter", false, false) => {
                 if let Some((row, column)) = self.selected {
@@ -2870,6 +3033,49 @@ impl DatabaseDataView {
             .debug_selector(|| "database-data-delete".to_owned())
             .on_click(cx.listener(|this, _, _, cx| this.delete_row(cx))),
         );
+        let undo_shortcut = keymap::shortcut_label(
+            if cfg!(target_os = "macos") {
+                "cmd-z"
+            } else {
+                "ctrl-z"
+            },
+            keymap::platform(),
+        );
+        let redo_shortcut = if cfg!(target_os = "macos") {
+            keymap::shortcut_label("cmd-shift-z", keymap::platform())
+        } else {
+            format!(
+                "{}, {}",
+                keymap::shortcut_label("ctrl-shift-z", keymap::platform()),
+                keymap::shortcut_label("ctrl-y", keymap::platform())
+            )
+        };
+        let can_undo = self.can_undo();
+        let can_redo = self.can_redo();
+        bar = bar.child(
+            icon_button(
+                "database-data-undo",
+                "general/undo",
+                "Undo",
+                Some(undo_shortcut.into()),
+                theme,
+            )
+            .debug_selector(|| "database-data-undo".to_owned())
+            .when(!can_undo, |this| this.opacity(0.4))
+            .on_click(cx.listener(|this, _, _, cx| this.undo(cx))),
+        );
+        bar = bar.child(
+            icon_button(
+                "database-data-redo",
+                "general/redo",
+                "Redo",
+                Some(redo_shortcut.into()),
+                theme,
+            )
+            .debug_selector(|| "database-data-redo".to_owned())
+            .when(!can_redo, |this| this.opacity(0.4))
+            .on_click(cx.listener(|this, _, _, cx| this.redo(cx))),
+        );
         bar = bar.child(
             small_button("database-data-submit", "Submit", theme)
                 .debug_selector(|| "database-data-submit".to_owned())
@@ -2885,16 +3091,7 @@ impl DatabaseDataView {
                 theme,
             )
             .debug_selector(|| "database-data-revert".to_owned())
-            .on_click(cx.listener(|this, _, _, cx| {
-                if this.busy(cx) {
-                    return;
-                }
-                this.model.revert();
-                this.submit = None;
-                this.error = None;
-                this.status = Some("The changes are reverted.".to_owned());
-                cx.notify();
-            })),
+            .on_click(cx.listener(|this, _, _, cx| this.revert_all(cx))),
         );
         bar.child(
             icon_button(

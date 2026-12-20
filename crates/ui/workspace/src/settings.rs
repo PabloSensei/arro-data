@@ -668,6 +668,9 @@ pub struct Settings {
     pub sql_keyword_case: SqlKeywordCase,
     /// Run SQL Script stops at the first statement that fails.
     pub sql_script_stop_on_error: bool,
+    /// Ctrl+Enter in a SQL console or script opens the Choose Statement to Execute window
+    /// when the caret offers more than one part; off, the statement at the caret runs.
+    pub sql_execute_choose: bool,
     /// The project tree selects the file of every tab that becomes active, as the Always
     /// Select Opened File switch of its view options says.
     pub project_always_select_opened_file: bool,
@@ -816,6 +819,7 @@ impl Default for Settings {
             sql_result_rows: DEFAULT_SQL_RESULT_ROWS,
             sql_keyword_case: SqlKeywordCase::Upper,
             sql_script_stop_on_error: true,
+            sql_execute_choose: true,
             project_always_select_opened_file: false,
             project_compact_middle_packages: true,
             ignored_files: DEFAULT_IGNORED_FILES
@@ -1425,6 +1429,32 @@ mod tests {
         assert_eq!(
             Settings::load(&file).sql_result_rows,
             super::MAX_SQL_RESULT_ROWS
+        );
+    }
+
+    #[test]
+    fn the_sql_execute_choose_setting_defaults_to_asking_and_round_trips() {
+        let dir = test_support::scratch("settings-sql-execute-choose");
+        let file = dir.join("settings.json");
+        std::fs::write(&file, r#"{"sql_script_stop_on_error": false}"#).unwrap();
+        let old = Settings::load(&file);
+        assert!(!old.sql_script_stop_on_error);
+        assert!(
+            old.sql_execute_choose,
+            "a file written before the setting existed still opens the chooser"
+        );
+
+        let settings = Settings {
+            sql_execute_choose: false,
+            ..Settings::default()
+        };
+        settings.save(&file).unwrap();
+        let stored = Settings::load(&file);
+        assert!(!stored.sql_execute_choose);
+        assert_eq!(
+            stored.sql_script_stop_on_error,
+            Settings::default().sql_script_stop_on_error,
+            "the chooser switch and the script stop switch stay separate"
         );
     }
 }

@@ -3035,6 +3035,9 @@ mod window_tests_data_consoles_panel;
 mod window_tests_data_run_script;
 
 #[cfg(all(test, windows))]
+mod window_tests_data_execute_setting;
+
+#[cfg(all(test, windows))]
 mod window_tests_data_sql_menu;
 
 #[cfg(all(test, windows))]
@@ -3045,3 +3048,6 @@ mod window_tests_data_schema_cache;
 
 #[cfg(all(test, windows))]
 mod window_tests_data_paste;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_undo;
