@@ -207,6 +207,12 @@ enum Item {
     /// A database, schema, table, view or column of the Database tool, as Search Everywhere
     /// finds it.
     DatabaseObject(database::ObjectEntry),
+    /// A SQL console of the Database tool, open in a tab or not, as Search Everywhere finds
+    /// it.
+    Console {
+        source: database::SourceId,
+        path: PathBuf,
+    },
 }
 
 /// A row on screen: a group header when `item` is empty.
@@ -1458,6 +1464,87 @@ impl Palette {
             .collect()
     }
 
+    /// The SQL consoles of the Database tool that match the query of Search Everywhere,
+    /// grouped under "SQL Consoles" in All. The query matches the name of the console and
+    /// the name of its source. A window without the tool has no such rows.
+    fn console_rows(&self, query: &str, limit: usize, cx: &App) -> Vec<RowData> {
+        let Some(active) = cx.try_global::<crate::database_panel::ActiveDatabase>() else {
+            return Vec::new();
+        };
+        let query = query.trim();
+        if query.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let consoles = active.0.read_with(cx, |panel, _| {
+            panel
+                .console_files()
+                .into_iter()
+                .map(|file| {
+                    let source_name = panel.source_title(&file.source);
+                    (file, source_name)
+                })
+                .collect::<Vec<_>>()
+        });
+        let open_tabs: HashSet<PathBuf> = self
+            .workspace
+            .upgrade()
+            .map(|workspace| {
+                workspace
+                    .read(cx)
+                    .open_tabs()
+                    .into_iter()
+                    .flatten()
+                    .map(|path| ::platform::path_key(&path))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut found: Vec<(u32, RowData)> = consoles
+            .into_iter()
+            .filter_map(|(file, source_name)| {
+                let by_title = database::smart_match(&file.name, query);
+                let by_source = database::smart_match(&source_name, query);
+                let (score, positions) = match (by_title, by_source) {
+                    (Some(title), Some(source)) if source.score > title.score => {
+                        (source.score, Vec::new())
+                    }
+                    (Some(title), _) => (title.score, title.positions),
+                    (None, Some(source)) => (source.score, Vec::new()),
+                    (None, None) => return None,
+                };
+                let open = open_tabs.contains(&::platform::path_key(&file.path));
+                let detail = if open {
+                    format!("{source_name} · open")
+                } else {
+                    source_name
+                };
+                Some((
+                    score,
+                    RowData {
+                        title: file.name,
+                        detail,
+                        icon: "fileTypes/sql",
+                        shortcut: None,
+                        indent: 0,
+                        toggle: None,
+                        matched: positions,
+                        item: Some(Item::Console {
+                            source: file.source,
+                            path: file.path,
+                        }),
+                    },
+                ))
+            })
+            .collect();
+        found.sort_by(|(left_score, left), (right_score, right)| {
+            right_score
+                .cmp(left_score)
+                .then_with(|| left.title.to_lowercase().cmp(&right.title.to_lowercase()))
+                .then_with(|| left.title.cmp(&right.title))
+                .then_with(|| left.detail.cmp(&right.detail))
+        });
+        found.into_iter().take(limit).map(|(_, row)| row).collect()
+    }
+
     fn symbol_rows(&self, scope_at: usize, limit: usize, classes: bool, cx: &App) -> Vec<RowData> {
         let root = self.project.root.as_path();
         let mut rows = merge_rows(self.batches_of(scope_at), limit);
@@ -1987,6 +2074,11 @@ impl Palette {
                             self.database_rows(&pattern.pattern, limit, cx),
                             &mut rows,
                         );
+                        group(
+                            "SQL Consoles",
+                            self.console_rows(&pattern.pattern, limit, cx),
+                            &mut rows,
+                        );
                     }
                     if matches!(tab, Tab::All | Tab::Symbols) && searching {
                         let at = usize::from(all);
@@ -2278,6 +2370,7 @@ impl Palette {
                 let (path, _) = self.structure.as_ref()?;
                 Some(PreviewTarget::at(path.clone(), Spot::Offset(*offset)))
             }
+            Item::Console { path, .. } => Some(PreviewTarget::file(path.clone())),
             _ => None,
         }
     }
@@ -2619,6 +2712,10 @@ impl Palette {
             Item::DatabaseObject(entry) => Some(entry.clone()),
             _ => None,
         };
+        let console = match &item {
+            Item::Console { source, path } => Some((source.clone(), path.clone())),
+            _ => None,
+        };
         // A row of the menu runs its action after the popup is gone: the action reaches the
         // workspace, which the update below holds.
         let menu_run = match &item {
@@ -2703,7 +2800,7 @@ impl Palette {
                     }
                     // Opened after the workspace update, so that the Database tool opens its
                     // tab without updating the workspace from inside its own update.
-                    Item::DatabaseObject(_) => {}
+                    Item::DatabaseObject(_) | Item::Console { .. } => {}
                 }
             })
             .ok();
@@ -2713,6 +2810,14 @@ impl Palette {
             let panel = active.0.clone();
             panel.update(cx, |panel, cx| {
                 panel.open_search_object(&entry, window, cx);
+            });
+        }
+        if let Some((source, path)) = console
+            && let Some(active) = cx.try_global::<crate::database_panel::ActiveDatabase>()
+        {
+            let panel = active.0.clone();
+            panel.update(cx, |panel, cx| {
+                panel.open_console_from_list(source, path, window, cx);
             });
         }
         if let Some(run) = menu_run {

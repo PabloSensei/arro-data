@@ -1464,7 +1464,7 @@ impl DatabaseDataView {
         cx.notify();
     }
 
-    /// Copies the selected row as a new row below it. The key columns stay empty, so the
+    /// Copies the selected rows below themselves. The key columns stay empty, so the
     /// database fills an auto-increment key and any other key is typed before Submit.
     fn clone_row(&mut self, cx: &mut Context<Self>) {
         if self.busy(cx) {
@@ -1475,19 +1475,52 @@ impl DatabaseDataView {
             cx.notify();
             return;
         }
-        let Some((row, _)) = self.selected else {
+        let rows = self.selected_rows();
+        if rows.is_empty() {
             return;
-        };
+        }
         let before = self.model.clone();
-        let Some(at) = self.model.clone_row(row) else {
+        let copies = self.model.clone_rows(&rows);
+        let Some(&at) = copies.last() else {
             return;
         };
         self.remember_change(before);
         self.select_cell(at, 0);
         self.scroll.scroll_to_item(at, ScrollStrategy::Nearest);
         self.error = None;
-        self.status = Some("The row is copied; Submit saves it.".to_owned());
+        self.status = Some(if rows.len() == 1 {
+            "The row is copied; Submit saves it.".to_owned()
+        } else {
+            format!("Copied {} row(s); Submit saves them.", rows.len())
+        });
         cx.notify();
+    }
+
+    /// The rows an edit of rows acts on: every row of the rectangles that pick rows, or
+    /// the row of the caret when the selection holds cells or columns instead.
+    fn selected_rows(&self) -> Vec<usize> {
+        let total = self.model.row_count();
+        if total == 0 {
+            return Vec::new();
+        }
+        let picks_rows = self.rects.iter().any(|span| span.pick == Pick::Rows);
+        if !picks_rows {
+            return self
+                .selected
+                .map(|(row, _)| row)
+                .filter(|&row| row < total)
+                .into_iter()
+                .collect();
+        }
+        let mut rows: Vec<usize> = self
+            .rects
+            .iter()
+            .filter(|span| span.pick == Pick::Rows)
+            .flat_map(|span| span.top.min(total - 1)..=span.bottom.min(total - 1))
+            .collect();
+        rows.sort_unstable();
+        rows.dedup();
+        rows
     }
 
     /// The condition of the selected cell for the filter field, when a cell is selected.
@@ -1929,29 +1962,43 @@ impl DatabaseDataView {
             cx.notify();
             return;
         }
-        let Some((row, _)) = self.selected else {
+        let rows = self.selected_rows();
+        if rows.is_empty() {
             return;
-        };
-        let existing = self
-            .model
-            .row(row)
-            .is_some_and(|found| found.kind() == RowKind::Existing);
+        }
+        let existing = rows.iter().any(|&row| {
+            self.model
+                .row(row)
+                .is_some_and(|found| found.kind() == RowKind::Existing)
+        });
         if existing && !self.model.has_key() {
             self.status = Some(NO_KEY_HINT.to_owned());
             cx.notify();
             return;
         }
         let before = self.model.clone();
-        self.model.delete_row(row);
+        self.model.delete_rows(&rows);
         self.remember_change(before);
-        let rows = self.model.row_count();
-        self.selected = (rows > 0).then(|| ((row).min(rows - 1), 0));
-        self.anchor = self.selected;
-        self.rects = self
-            .selected
-            .into_iter()
-            .map(|cell| Span::new(Pick::Cells, cell, cell))
-            .collect();
+        let left = self.model.row_count();
+        let columns = self.model.columns().len();
+        if left > 0 && columns > 0 {
+            let row = rows[0].min(left - 1);
+            let column = self
+                .selected
+                .map(|(_, column)| column)
+                .unwrap_or(0)
+                .min(columns - 1);
+            self.selected = Some((row, column));
+            self.anchor = self.selected;
+            self.rects = vec![Span::new(Pick::Cells, (row, column), (row, column))];
+        } else {
+            self.selected = None;
+            self.anchor = None;
+            self.rects.clear();
+        }
+        self.drag = None;
+        self.error = None;
+        self.status = Some(format!("Deleted {} row(s); Submit saves them.", rows.len()));
         cx.notify();
     }
 
@@ -3134,6 +3181,12 @@ impl DatabaseDataView {
         let html = view.clone();
         let null = view.clone();
         let clone = view.clone();
+        let delete = view.clone();
+        let delete_label = if self.selected_rows().len() > 1 {
+            "Delete Rows"
+        } else {
+            "Delete Row"
+        };
         let filter = view.clone();
         let go = view.clone();
         let referenced = self.referenced_row_target().is_some();
@@ -3199,6 +3252,12 @@ impl DatabaseDataView {
                     .shortcut("Ctrl+D"),
                 );
             }
+            entries.push(
+                MenuEntry::new(delete_label, move |_, cx| {
+                    delete.update(cx, |view, cx| view.delete_row(cx));
+                })
+                .shortcut("Ctrl+Delete"),
+            );
         }
         if referenced {
             entries.push(MenuEntry::separator());

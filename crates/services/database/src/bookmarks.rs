@@ -148,6 +148,49 @@ impl BookmarkStore {
         Ok(query)
     }
 
+    /// Replaces the query with `id` with the given name, folder, SQL and dialect, keeping its
+    /// id and its place in the library. A name and a folder of another query are refused, so
+    /// the library never holds two queries of the same name and folder.
+    pub fn update_query(
+        &mut self,
+        id: &str,
+        name: &str,
+        folder: &str,
+        sql: &str,
+        dialect: Option<String>,
+    ) -> Result<SavedQuery, String> {
+        if !self.queries.iter().any(|query| query.id == id) {
+            return Err("The query is no longer in the library.".to_owned());
+        }
+        let name = name.trim();
+        let folder = folder.trim();
+        if name.is_empty() {
+            return Err("The query has no name.".to_owned());
+        }
+        if sql.trim().is_empty() {
+            return Err("The query has no SQL.".to_owned());
+        }
+        if self.queries.iter().any(|query| {
+            query.id != id
+                && query.name.eq_ignore_ascii_case(name)
+                && query.folder.eq_ignore_ascii_case(folder)
+        }) {
+            return Err("The library already has a query with this name and folder.".to_owned());
+        }
+        let updated_at = now_ms();
+        let query = self
+            .queries
+            .iter_mut()
+            .find(|query| query.id == id)
+            .expect("the query was found above");
+        query.name = name.to_owned();
+        query.folder = folder.to_owned();
+        query.sql = sql.to_owned();
+        query.dialect = dialect;
+        query.updated_at = updated_at;
+        Ok(query.clone())
+    }
+
     /// Drops the query with `id` and returns whether the library held it.
     pub fn delete(&mut self, id: &str) -> bool {
         let before = self.queries.len();
@@ -297,6 +340,116 @@ mod tests {
             vec![users.id.clone()],
             "the other query stays"
         );
+    }
+
+    #[test]
+    fn updating_a_query_changes_its_fields_and_keeps_its_id_and_place() {
+        let mut store = BookmarkStore::default();
+        let first = store
+            .save_query("Users", "Reports", "SELECT 1", None)
+            .expect("the first query is saved");
+        let second = store
+            .save_query("Orders", "Sales", "SELECT 2", None)
+            .expect("the second query is saved");
+
+        let updated = store
+            .update_query(
+                &first.id,
+                " Active users ",
+                " Analytics ",
+                "SELECT 3",
+                Some("MySql".into()),
+            )
+            .expect("the query is updated");
+        assert_eq!(updated.id, first.id, "the id of the entry stays");
+        assert_eq!(updated.name, "Active users");
+        assert_eq!(updated.folder, "Analytics");
+        assert_eq!(updated.sql, "SELECT 3");
+        assert_eq!(updated.dialect.as_deref(), Some("MySql"));
+        assert!(updated.updated_at >= first.updated_at);
+        assert_eq!(store.all().len(), 2, "the library does not grow");
+        assert_eq!(store.all()[0], updated, "the entry keeps its place");
+        assert_eq!(store.all()[1], second, "the other query is untouched");
+    }
+
+    #[test]
+    fn updating_to_the_name_and_folder_of_another_query_is_refused() {
+        let mut store = BookmarkStore::default();
+        let first = store
+            .save_query("Active users", "Reports", "SELECT 1", None)
+            .expect("the first query is saved");
+        let second = store
+            .save_query("Orders", "Sales", "SELECT 2", None)
+            .expect("the second query is saved");
+
+        assert_eq!(
+            store.update_query(&first.id, "orders", "SALES", "SELECT 3", None),
+            Err("The library already has a query with this name and folder.".to_owned())
+        );
+        assert_eq!(store.all(), &[first.clone(), second.clone()]);
+
+        let updated = store
+            .update_query(&first.id, "ACTIVE USERS", "reports", "SELECT 9", None)
+            .expect("keeping its own name and folder is not a collision");
+        assert_eq!(updated.id, first.id);
+        assert_eq!(updated.sql, "SELECT 9");
+    }
+
+    #[test]
+    fn updating_with_an_empty_name_or_sql_is_refused() {
+        let mut store = BookmarkStore::default();
+        let saved = store
+            .save_query("Users", "Reports", "SELECT 1", None)
+            .expect("the query is saved");
+
+        assert_eq!(
+            store.update_query(&saved.id, "  ", "Reports", "SELECT 1", None),
+            Err("The query has no name.".to_owned())
+        );
+        assert_eq!(
+            store.update_query(&saved.id, "Users", "Reports", "  \n\t", None),
+            Err("The query has no SQL.".to_owned())
+        );
+        assert_eq!(store.all(), &[saved]);
+    }
+
+    #[test]
+    fn updating_an_unknown_id_is_refused() {
+        let mut store = BookmarkStore::default();
+        let saved = store
+            .save_query("Users", "Reports", "SELECT 1", None)
+            .expect("the query is saved");
+
+        assert_eq!(
+            store.update_query("missing", "Users", "Reports", "SELECT 2", None),
+            Err("The query is no longer in the library.".to_owned())
+        );
+        assert_eq!(store.all(), &[saved]);
+    }
+
+    #[test]
+    fn an_updated_query_is_read_back_from_the_file() {
+        let directory = test_support::TempDir::new("database-saved-queries-update");
+        let mut store = BookmarkStore::load(directory.path());
+        let saved = store
+            .save_query("Users", "Reports", "SELECT 1", None)
+            .expect("the query is saved");
+        let updated = store
+            .update_query(
+                &saved.id,
+                "Active users",
+                "Sales",
+                "SELECT 2",
+                Some("PostgreSql".into()),
+            )
+            .expect("the query is updated");
+        store
+            .save(directory.path())
+            .expect("the library is written");
+
+        let read = BookmarkStore::load(directory.path());
+        assert_eq!(read.all(), &[updated]);
+        assert_eq!(read.all()[0].id, saved.id);
     }
 
     #[test]

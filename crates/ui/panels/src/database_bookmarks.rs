@@ -70,6 +70,8 @@ pub struct SavedQueriesModal {
     selected: usize,
     /// The form of `Save Current SQL`, open while the user names the query.
     form_open: bool,
+    /// The id of the library query the form edits; `None` saves the draft SQL as a new query.
+    editing_id: Option<String>,
     name: TextField,
     folder_field: TextField,
     /// The SQL the window was opened with, waiting for a name.
@@ -110,6 +112,7 @@ impl SavedQueriesModal {
                 matches: Vec::new(),
                 selected: 0,
                 form_open: draft_sql.is_some(),
+                editing_id: None,
                 name: TextField::default(),
                 folder_field: TextField::default(),
                 draft_sql,
@@ -185,6 +188,7 @@ impl SavedQueriesModal {
 
     fn toggle_form(&mut self, cx: &mut Context<Self>) {
         self.form_open = !self.form_open;
+        self.editing_id = None;
         self.status = None;
         self.active = if self.form_open {
             Field::Name
@@ -194,20 +198,46 @@ impl SavedQueriesModal {
         cx.notify();
     }
 
+    /// Opens the form with the fields of the chosen query, so Save replaces that query in place.
+    fn edit_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(query) = self.selected_query().cloned() else {
+            return;
+        };
+        self.editing_id = Some(query.id);
+        self.name = TextField::from_text(query.name);
+        self.folder_field = TextField::from_text(query.folder);
+        self.draft_sql = Some(query.sql);
+        self.form_open = true;
+        self.active = Field::Name;
+        self.status = None;
+        cx.notify();
+    }
+
     /// Saves the draft SQL under the name and the folder of the form, writes the library and
-    /// keeps the saved query chosen.
+    /// keeps the saved query chosen. When the form edits a query of the library, that query is
+    /// replaced in place; otherwise the SQL is saved by its name and folder as before.
     fn save_current(&mut self, cx: &mut Context<Self>) {
         let Some(sql) = self.draft_sql.clone() else {
             self.status = Some("There is no SQL to save.".to_owned());
             cx.notify();
             return;
         };
-        let saved = match self.store.save_query(
-            &self.name.text,
-            &self.folder_field.text,
-            &sql,
-            self.dialect.clone(),
-        ) {
+        let result = match self.editing_id.clone() {
+            Some(id) => self.store.update_query(
+                &id,
+                &self.name.text,
+                &self.folder_field.text,
+                &sql,
+                self.dialect.clone(),
+            ),
+            None => self.store.save_query(
+                &self.name.text,
+                &self.folder_field.text,
+                &sql,
+                self.dialect.clone(),
+            ),
+        };
+        let saved = match result {
             Ok(saved) => saved,
             Err(reason) => {
                 self.status = Some(reason);
@@ -215,6 +245,7 @@ impl SavedQueriesModal {
                 return;
             }
         };
+        self.editing_id = None;
         self.name = TextField::default();
         self.folder_field = TextField::default();
         self.form_open = false;
@@ -232,6 +263,13 @@ impl SavedQueriesModal {
             return;
         };
         if self.store.delete(&id) {
+            if self.editing_id.as_deref() == Some(id.as_str()) {
+                self.editing_id = None;
+                self.form_open = false;
+                self.name = TextField::default();
+                self.folder_field = TextField::default();
+                self.active = Field::Search;
+            }
             self.write(cx);
             self.refresh(cx);
         }
@@ -498,11 +536,13 @@ impl SavedQueriesModal {
                     .gap(px(SPACE_M))
                     .child(save)
                     .child(toggle)
-                    .child(
-                        div()
-                            .text_color(theme.text_muted)
-                            .child("The query of the console is saved with its dialect"),
-                    ),
+                    .child(div().text_color(theme.text_muted).child(
+                        if self.editing_id.is_some() {
+                            "The saved query is updated in place"
+                        } else {
+                            "The query of the console is saved with its dialect"
+                        },
+                    )),
             ))
     }
 
@@ -698,6 +738,15 @@ impl SavedQueriesModal {
             theme,
         )
         .on_click(cx.listener(|this, _, window, cx| this.hand(true, window, cx)));
+        let edit = dialog_button(
+            "database-bookmarks-edit",
+            "database-bookmarks-edit".to_owned(),
+            "Edit",
+            false,
+            has_selection,
+            theme,
+        )
+        .on_click(cx.listener(|this, _, _, cx| this.edit_selected(cx)));
         let delete = dialog_button(
             "database-bookmarks-delete",
             "database-bookmarks-delete".to_owned(),
@@ -719,6 +768,7 @@ impl SavedQueriesModal {
         let buttons = DialogButtons::new()
             .primary(insert)
             .other(run)
+            .other(edit)
             .other(delete)
             .other(close)
             .into_row();
@@ -802,6 +852,16 @@ impl SavedQueriesModal {
     /// The last failure on screen, for the window tests.
     pub(crate) fn status_for_test(&self) -> Option<String> {
         self.status.clone()
+    }
+
+    /// The text of the name field of the form, for the window tests.
+    pub(crate) fn name_field_for_test(&self) -> String {
+        self.name.text.clone()
+    }
+
+    /// The text of the folder field of the form, for the window tests.
+    pub(crate) fn folder_field_for_test(&self) -> String {
+        self.folder_field.text.clone()
     }
 }
 

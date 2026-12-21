@@ -562,6 +562,43 @@ impl DataModel {
         }
     }
 
+    /// Deletes the rows at `rows` in one step. The indices are taken from the end, so a
+    /// row that leaves the model does not move the rows still to delete; duplicates and
+    /// indices past the page are ignored.
+    pub fn delete_rows(&mut self, rows: &[usize]) {
+        let mut indices: Vec<usize> = rows
+            .iter()
+            .copied()
+            .filter(|&index| index < self.rows.len())
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        for index in indices.into_iter().rev() {
+            self.delete_row(index);
+        }
+    }
+
+    /// Copies the rows at `rows` below themselves, from the end so that each copy stays
+    /// below its own row. Returns the indices of the copies in the order of the rows;
+    /// duplicates and indices past the page are ignored.
+    pub fn clone_rows(&mut self, rows: &[usize]) -> Vec<usize> {
+        let mut indices: Vec<usize> = rows
+            .iter()
+            .copied()
+            .filter(|&index| index < self.rows.len())
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        for index in indices.iter().rev() {
+            self.clone_row(*index);
+        }
+        indices
+            .iter()
+            .enumerate()
+            .map(|(offset, &row)| row + 1 + offset)
+            .collect()
+    }
+
     pub fn set_error(&mut self, index: usize, message: Option<String>) {
         if let Some(row) = self.rows.get_mut(index) {
             row.error = message;
@@ -1474,6 +1511,77 @@ mod tests {
         assert_eq!(model.row_count(), 2);
         assert!(!model.is_dirty());
         assert!(model.plan(Dialect::H2, &table()).is_empty());
+    }
+
+    #[test]
+    fn several_rows_are_deleted_from_the_end_in_one_step() {
+        let mut model = model();
+        let added = model.add_row();
+        model.set_text(added, 0, "3").unwrap();
+        model.delete_rows(&[0, added, added, 99]);
+
+        assert_eq!(model.row_count(), 2, "the added row left the model");
+        assert_eq!(model.row(0).map(DataRow::kind), Some(RowKind::Deleted));
+        assert_eq!(model.row(1).map(DataRow::kind), Some(RowKind::Existing));
+        let plan = model.plan(Dialect::H2, &table());
+        assert_eq!(plan.error, None);
+        assert_eq!(
+            plan.statements,
+            vec![Statement {
+                sql: "DELETE FROM \"PUBLIC\".\"OWNERS\" WHERE \"ID\" = 1".into(),
+                row: Some(0),
+                one_row: true,
+            }]
+        );
+
+        let mut model = self::model();
+        model.delete_rows(&[1, 0]);
+        assert_eq!(
+            model.rows().iter().map(DataRow::kind).collect::<Vec<_>>(),
+            vec![RowKind::Deleted, RowKind::Deleted]
+        );
+        let plan = model.plan(Dialect::H2, &table());
+        assert_eq!(plan.statements.len(), 2, "{plan:?}");
+    }
+
+    #[test]
+    fn several_rows_are_cloned_below_their_own_rows() {
+        let mut model = model();
+        let copies = model.clone_rows(&[1, 0, 1, 99]);
+
+        assert_eq!(copies, vec![1, 3]);
+        assert_eq!(
+            model.rows().iter().map(DataRow::kind).collect::<Vec<_>>(),
+            vec![
+                RowKind::Existing,
+                RowKind::New,
+                RowKind::Existing,
+                RowKind::New,
+            ]
+        );
+        assert_eq!(model.row(1).and_then(|row| row.cell(0)), None);
+        assert_eq!(
+            model.row(1).and_then(|row| row.cell(1)),
+            Some(&Value::Text("Ann".into()))
+        );
+        assert_eq!(model.row(3).and_then(|row| row.cell(0)), None);
+        assert_eq!(
+            model.row(3).and_then(|row| row.cell(1)),
+            Some(&Value::Text("O'Neil".into()))
+        );
+        let sqls: Vec<String> = model
+            .plan(Dialect::H2, &table())
+            .statements
+            .into_iter()
+            .map(|statement| statement.sql)
+            .collect();
+        assert_eq!(
+            sqls,
+            vec![
+                "INSERT INTO \"PUBLIC\".\"OWNERS\" (\"NAME\", \"AGE\") VALUES ('Ann', 30)",
+                "INSERT INTO \"PUBLIC\".\"OWNERS\" (\"NAME\", \"AGE\") VALUES ('O''Neil', NULL)",
+            ]
+        );
     }
 
     #[test]

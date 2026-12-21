@@ -2094,6 +2094,11 @@ impl DatabasePanel {
             .then(|| database::console_path(&self.state_dir, source))
     }
 
+    /// Every console file of every source, open in a tab or not.
+    pub(crate) fn console_files(&self) -> Vec<database::ConsoleFile> {
+        database::list_all_consoles(&self.state_dir, &self.sources)
+    }
+
     /// The source a `.sql` script runs against: the console of a source, or the source
     /// the user picked in the bar above a file of the project.
     pub(crate) fn source_of_script(&self, path: &Path) -> Option<SourceId> {
