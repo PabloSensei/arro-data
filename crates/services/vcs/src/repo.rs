@@ -1835,13 +1835,11 @@ impl Repository {
     }
 
     /// Moves the current branch to `commit`, keeping or throwing the changes away as the
-    /// Reset dialog chose.
+    /// Reset dialog chose. The commit is a hash from the log, and older Git (2.34 on
+    /// Ubuntu 22.04) does not accept `--end-of-options` for `reset`.
     pub fn reset(&self, commit: &str, mode: ResetMode) -> io::Result<()> {
         self.git
-            .run(
-                &self.root,
-                ["reset", mode.flag(), "--end-of-options", commit],
-            )
+            .run(&self.root, ["reset", mode.flag(), commit])
             .map(drop)
     }
 

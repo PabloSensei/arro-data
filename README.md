@@ -42,7 +42,7 @@
 </p>
 
 > [!NOTE]
-> **Arro Data `0.9.2`** is a Linux reliability update: the app now **exits cleanly on Ubuntu/X11 and Wayland** (the GPU platform is released before thread teardown instead of aborting in a thread-local destructor), the Linux release workflow runs the full `panels` unit/window test suite and a headless **Xvfb smoke launch** that opens the window with the Database tool and checks a clean exit. All fixes from 0.9.1 remain included. Bug reports and feedback are welcome.
+> **Arro Data `0.9.2`** is a Linux reliability update: the app now **exits cleanly on Ubuntu/X11 and Wayland** (the GPU platform is released before thread teardown instead of aborting in a thread-local destructor), the **Reset Current Branch** dialog works with Ubuntu 22.04's Git 2.34, the Linux release workflow runs the full `panels` unit/window test suite and a headless **Xvfb smoke launch** that opens the window with the Database tool and checks a clean exit. All fixes from 0.9.1 remain included. Bug reports and feedback are welcome.
 
 ## Why Arro Data
 
