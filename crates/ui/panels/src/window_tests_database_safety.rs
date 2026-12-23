@@ -32,6 +32,7 @@ use crate::window_tests_database_data::{count, data_tab, owners, page, table, wa
 use crate::window_tests_database_sources::{
     StandIn, data_sources_of, field_text, open as open_sources, retype,
 };
+use crate::window_tests_menus::click_menu_row;
 
 const SOURCE: &str = "owners";
 
@@ -687,7 +688,7 @@ fn copy_as_insert_takes_only_the_selected_cells(cx: &mut TestAppContext) {
     right_click(cx, window, inside);
 
     draw(cx, window);
-    click(cx, window, "menu-1");
+    click_menu_row(cx, window, "Copy as INSERT");
 
     let text = cx.read(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
     assert_eq!(

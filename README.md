@@ -42,7 +42,7 @@
 </p>
 
 > [!NOTE]
-> **Arro Data `0.9.1`** is a reliability and performance audit release: schema reading errors no longer leave **Reading the schema…** stuck and keep cached tables; connections appear immediately at startup while schema caches load in the background as compact JSON; Undo/Redo memory is capped (100 steps / 16 MiB) and clipboard paste clones the data model once; Search Everywhere caches database objects and consoles across keystrokes; the **SQL Consoles** panel reuses its snapshot until connections or tabs change. Saved query editing, SQL Consoles search, and multi-row Delete/Clone from 0.9.0 remain included. Bug reports and feedback are welcome.
+> **Arro Data `0.9.2`** is a Linux reliability update: the app now **exits cleanly on Ubuntu/X11 and Wayland** (the GPU platform is released before thread teardown instead of aborting in a thread-local destructor), the Linux release workflow runs the full `panels` unit/window test suite and a headless **Xvfb smoke launch** that opens the window with the Database tool and checks a clean exit. All fixes from 0.9.1 remain included. Bug reports and feedback are welcome.
 
 ## Why Arro Data
 

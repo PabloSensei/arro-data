@@ -72,7 +72,9 @@ jobs:
                 build-essential binutils ca-certificates cmake curl git pkg-config \
                 openjdk-17-jdk-headless \
                 libfontconfig1-dev libwayland-dev libx11-dev libxcb1-dev \
-                libxkbcommon-dev libxkbcommon-x11-dev > /dev/null
+                libxkbcommon-dev libxkbcommon-x11-dev \
+                xvfb libegl1 libgles2 libgl1-mesa-dri libglx-mesa0 libvulkan1 \
+                mesa-vulkan-drivers > /dev/null
               git config --global --add safe.directory /src
               curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
               export PATH="$CARGO_HOME/bin:$PATH"
@@ -80,7 +82,14 @@ jobs:
               cargo --version
 
               cargo test -p database -p database-support -p arro-data
+              cargo test -p panels --lib -- --test-threads=4
               cargo build --release -p arro-data
+              # Open the release binary under a virtual X server and check that the
+              # Database tool opens and the window closes cleanly.
+              timeout 90s xvfb-run -a -s "-screen 0 1600x1000x24" \
+                env -u WAYLAND_DISPLAY target/release/arro-data \
+                --state-dir /tmp/arro-data-smoke \
+                --script "wait:2500;show:database;wait:1500;expect-tool:database;quit"
 
               newest=$(objdump -T target/release/arro-data | grep -o "GLIBC_[0-9.]*" | sort -uV | tail -1)
               echo "newest glibc symbol: $newest"

@@ -17,6 +17,8 @@ use std::cell::RefCell;
     target_os = "macos"
 ))]
 use std::rc::Rc;
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+use std::rc::Weak;
 
 #[cfg(any(
     windows,
@@ -38,9 +40,12 @@ thread_local! {
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 thread_local! {
-    /// The platform of the application, kept so that a change of the scale reaches every
-    /// window. It lives on the thread that runs the UI.
-    static PLATFORM: RefCell<Option<Rc<gpui_linux::LinuxPlatform>>> =
+    /// The platform of the application, kept weak so that a change of the scale reaches
+    /// every window. The application owns the platform and drops it before the thread
+    /// ends: the GPU context of the platform must not be dropped later by the
+    /// destructor of a thread local, after wgpu's own thread locals are gone. It lives on
+    /// the thread that runs the UI.
+    static PLATFORM: RefCell<Option<Weak<gpui_linux::LinuxPlatform>>> =
         const { RefCell::new(None) };
 }
 
@@ -72,7 +77,7 @@ pub(crate) fn platform() -> Rc<dyn Platform> {
     let platform = Rc::new(gpui_linux::LinuxPlatform::new(
         gpui_kit::WindowingModes::all(),
     ));
-    PLATFORM.with(|slot| *slot.borrow_mut() = Some(platform.clone()));
+    PLATFORM.with(|slot| *slot.borrow_mut() = Some(Rc::downgrade(&platform)));
     platform
 }
 
@@ -98,7 +103,7 @@ pub fn set_ui_scale(ui_scale: f32) {
     });
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     PLATFORM.with(|slot| {
-        if let Some(platform) = slot.borrow().as_ref() {
+        if let Some(platform) = slot.borrow().as_ref().and_then(Weak::upgrade) {
             platform.set_ui_scale(ui_scale);
         }
     });
