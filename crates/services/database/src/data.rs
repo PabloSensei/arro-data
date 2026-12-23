@@ -406,6 +406,39 @@ impl DataRow {
     fn edited(&self) -> bool {
         (0..self.values.len()).any(|column| self.is_edited(column))
     }
+
+    fn approx_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>();
+        bytes += self.values.len() * std::mem::size_of::<Cell>();
+        for cell in &self.values {
+            if let Cell::Value(value) = cell {
+                bytes += value_approx_bytes(value);
+            }
+        }
+        if let Some(original) = &self.original {
+            for value in original {
+                bytes += value_approx_bytes(value);
+            }
+        }
+        if let Some(error) = &self.error {
+            bytes += error.len();
+        }
+        bytes
+    }
+}
+
+/// The fixed part of a value plus the bytes of the text or blob it holds.
+fn value_approx_bytes(value: &Value) -> usize {
+    let fixed = std::mem::size_of::<Value>();
+    match value {
+        Value::Null | Value::Integer(_) | Value::Real(_) | Value::Boolean(_) => fixed,
+        Value::Decimal(text)
+        | Value::Text(text)
+        | Value::Date(text)
+        | Value::Time(text)
+        | Value::Timestamp(text) => fixed + text.len(),
+        Value::Binary { base64, .. } => fixed + base64.len(),
+    }
 }
 
 /// Whether two values are the same cell. A result may carry `NaN`, which never equals
@@ -644,21 +677,38 @@ impl DataModel {
             .is_some_and(|column| column.kind != ColumnKind::Binary)
     }
 
+    /// A cheap estimate of the memory the model holds, in bytes: the schema, the rows, the
+    /// values and their original copies. Text and byte values count by their length, the
+    /// other values by their enum size. The estimate bounds the history of the grid, so it
+    /// follows the real size but need not match the allocator.
+    pub fn approx_bytes(&self) -> usize {
+        let columns = self
+            .columns
+            .iter()
+            .map(|column| {
+                std::mem::size_of::<Column>() + column.name.len() + column.type_name.len()
+            })
+            .sum::<usize>();
+        let key = self.key.len() * std::mem::size_of::<usize>();
+        let rows = self.rows.iter().map(DataRow::approx_bytes).sum::<usize>();
+        std::mem::size_of::<Self>() + columns + key + rows
+    }
+
     /// Puts a block of text cells into the grid from `(row, column)` down and to the right.
     /// Existing rows take the text as an editor does; rows below the page are added, and a
     /// key column of a new row that the block leaves empty stays unset for the database
     /// default. An empty cell of an existing row is NULL in a nullable column and an empty
-    /// string in a text column that does not allow NULL. The block is applied to a copy, so
-    /// an error leaves the model as it was.
-    pub fn paste_cells(
-        &mut self,
+    /// string in a text column that does not allow NULL. The block is applied to a copy,
+    /// which is cloned once and returned; an error leaves the model as it was.
+    pub fn with_paste_cells(
+        &self,
         row: usize,
         column: usize,
         block: &[Vec<String>],
-    ) -> Result<(), String> {
+    ) -> Result<DataModel, String> {
         let width = block.iter().map(Vec::len).max().unwrap_or(0);
         if width == 0 {
-            return Ok(());
+            return Ok(self.clone());
         }
         let columns = self.columns.len();
         if column >= columns || column + width > columns {
@@ -720,6 +770,18 @@ impl DataModel {
                 }
             }
         }
+        Ok(next)
+    }
+
+    /// Applies a pasted block to the model in place. The copy of [`DataModel::with_paste_cells`]
+    /// is the only clone, and an error leaves the model as it was.
+    pub fn paste_cells(
+        &mut self,
+        row: usize,
+        column: usize,
+        block: &[Vec<String>],
+    ) -> Result<(), String> {
+        let next = self.with_paste_cells(row, column, block)?;
         *self = next;
         Ok(())
     }
@@ -2060,5 +2122,40 @@ mod tests {
         let error = model.paste_cells(0, 2, &cells(&[&[""]])).unwrap_err();
         assert!(error.contains("does not allow NULL"), "{error}");
         assert_eq!(model, before);
+    }
+
+    #[test]
+    fn approx_bytes_grows_with_rows_and_longer_text() {
+        let mut model = model();
+        let one_row = model.approx_bytes();
+        model.add_row();
+        let two_rows = model.approx_bytes();
+        assert!(two_rows > one_row);
+
+        let mut longer = model.clone();
+        longer.set_text(0, 1, &"x".repeat(2048)).unwrap();
+        assert!(
+            longer.approx_bytes() >= two_rows + 2000,
+            "a long text adds its length to the estimate"
+        );
+    }
+
+    #[test]
+    fn with_paste_cells_matches_paste_cells_and_leaves_the_model_on_error() {
+        let block = cells(&[&["10", "Ann Lee"], &["20", "Bob"], &["30", "Cara"]]);
+        let mut direct = model();
+        direct.paste_cells(0, 0, &block).unwrap();
+        let pasted = model()
+            .with_paste_cells(0, 0, &block)
+            .expect("the block applies to a copy");
+        assert_eq!(pasted, direct);
+
+        let original = model();
+        let before = original.clone();
+        let error = original
+            .with_paste_cells(0, 0, &cells(&[&["10", "Ann"], &["abc", "Bob"]]))
+            .unwrap_err();
+        assert!(error.contains("abc is not a whole number"), "{error}");
+        assert_eq!(original, before);
     }
 }

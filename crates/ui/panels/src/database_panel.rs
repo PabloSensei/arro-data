@@ -1127,6 +1127,8 @@ pub struct DatabasePanel {
     expanded: HashSet<(SourceId, String, String)>,
     errors: HashMap<SourceId, String>,
     schema_loading: HashSet<SourceId>,
+    /// The id of the `Schema` command that is reading the schema of a source.
+    schema_ids: HashMap<SourceId, u64>,
     /// The tabs of the statements of the console, oldest first.
     results: Vec<ConsoleResult>,
     /// The tab the grid shows.
@@ -1333,6 +1335,7 @@ impl DatabasePanel {
                 expanded: HashSet::new(),
                 errors: HashMap::new(),
                 schema_loading: HashSet::new(),
+                schema_ids: HashMap::new(),
                 results: Vec::new(),
                 active_result: None,
                 tabs_by_query: HashMap::new(),
@@ -2782,6 +2785,29 @@ impl DatabasePanel {
         cx.notify();
     }
 
+    /// Starts a reading of the schema of a source with the id its `Schema` command would
+    /// have, as `request_schema` sends it, for the window tests.
+    #[cfg(test)]
+    pub(crate) fn begin_schema_request_for_test(
+        &mut self,
+        source: &SourceId,
+        cx: &mut Context<Self>,
+    ) -> u64 {
+        let id = self.next();
+        self.schema_staged.remove(source);
+        self.schema_ids.insert(source.clone(), id);
+        self.schema_loading.insert(source.clone());
+        self.schema_staged.insert(source.clone(), Vec::new());
+        cx.notify();
+        id
+    }
+
+    /// Whether the schema of a source is being read now, for the window tests.
+    #[cfg(test)]
+    pub(crate) fn schema_loading_for_test(&self, source: &SourceId) -> bool {
+        self.schema_loading.contains(source)
+    }
+
     /// Starts an attempt to connect a source that the helper answers with `id`, and a reading
     /// of its schema that waits for the attempt, as the window asks it, for the window tests.
     #[cfg(test)]
@@ -2942,28 +2968,53 @@ impl DatabasePanel {
 
     fn load_sources(&mut self, cx: &mut Context<Self>) {
         let directory = self.state_dir.clone();
-        let job = cx.background_executor().spawn(async move {
-            let store = SourceStore::load(&directory);
-            let caches = database::load_schema_caches(&directory, &store.sources);
-            (store, caches)
-        });
+        let job = cx
+            .background_executor()
+            .spawn(async move { SourceStore::load(&directory) });
         cx.spawn(async move |this, cx| {
-            let (store, caches) = job.await;
+            let store = job.await;
             this.update(cx, |this, cx| {
                 // A window test hands its source to a scripted connection before the file
                 // of the project arrives; the file then has nothing to say about it.
                 this.tree_width = this.tree_width.or(store.tree_width);
                 if this.scripted.is_none() {
                     this.sources = store.sources;
-                    for (id, cache) in caches {
-                        this.apply_schema_cache(&id, cache, cx);
-                    }
                 }
                 if this.selected.is_none() {
                     this.selected = this.sources.first().map(|source| source.id.clone());
                 }
                 this.sources_loaded = true;
                 this.start_datagrip_sources_check(cx);
+                if this.scripted.is_none() {
+                    // The schema caches can be large; reading them in the background lets
+                    // the sources show at once.
+                    let directory = this.state_dir.clone();
+                    let sources = this.sources.clone();
+                    let job = cx
+                        .background_executor()
+                        .spawn(async move { database::load_schema_caches(&directory, &sources) });
+                    cx.spawn(async move |this, cx| {
+                        let caches = job.await;
+                        let _ = this.update(cx, |this, cx| {
+                            if this.scripted.is_some() {
+                                return;
+                            }
+                            for (id, cache) in caches {
+                                let current = this
+                                    .sources
+                                    .iter()
+                                    .find(|known| known.id == id)
+                                    .is_some_and(|known| {
+                                        known.url == cache.url && known.kind == cache.kind
+                                    });
+                                if current {
+                                    this.apply_schema_cache(&id, cache, cx);
+                                }
+                            }
+                        });
+                    })
+                    .detach();
+                }
                 cx.notify();
             })
             .ok();
@@ -3534,6 +3585,7 @@ impl DatabasePanel {
             self.connect_ids.clear();
             self.database_connect_ids.clear();
             self.database_schema_ids.clear();
+            self.schema_ids.clear();
             self.query_ids.clear();
             self.passwords.clear();
             self.after_connect.clear();
@@ -3590,6 +3642,9 @@ impl DatabasePanel {
                 if self.connect_ids.remove(&source).is_some() {
                     self.connect_refused.insert(source.clone());
                 }
+                self.schema_ids.remove(&source);
+                self.schema_loading.remove(&source);
+                self.schema_staged.remove(&source);
                 self.errors.insert(
                     source.clone(),
                     "The connection to the helper is closed.".into(),
@@ -3740,6 +3795,7 @@ impl DatabasePanel {
                     // reading that waited for it stops, and the error stands in its place.
                     self.schema_loading.remove(&source);
                     self.schema_staged.remove(&source);
+                    self.schema_ids.remove(&source);
                     self.errors
                         .insert(source.clone(), format!("The connection failed: {message}"));
                     if driver_refused(&message) {
@@ -3749,6 +3805,17 @@ impl DatabasePanel {
                     // fresh one, with the driver the user may download in between.
                     self.sessions.remove(&source);
                     self.forget_databases(&source);
+                    cx.notify();
+                    return;
+                }
+                // A reading of the schema that failed leaves the old or cached tables on
+                // screen and says why it is not read instead of staying "Reading the schema…".
+                if database.is_none() && self.schema_ids.get(&source) == Some(&id) {
+                    self.schema_ids.remove(&source);
+                    self.schema_loading.remove(&source);
+                    self.schema_staged.remove(&source);
+                    self.errors
+                        .insert(source.clone(), format!("The schema is not read: {message}"));
                     cx.notify();
                     return;
                 }
@@ -3793,7 +3860,15 @@ impl DatabasePanel {
                     self.run_next(cx);
                 }
             }
-            Event::Schema { schema, .. } => {
+            Event::Schema { id, schema, .. } => {
+                if self
+                    .schema_ids
+                    .get(&source)
+                    .is_some_and(|current| *current != id)
+                {
+                    // A batch of an older reading does not mix into the one read now.
+                    return;
+                }
                 let tables = match self.schema_staged.get_mut(&source) {
                     Some(staged) => staged,
                     None => self.tables.entry(source.clone()).or_default(),
@@ -3809,12 +3884,19 @@ impl DatabasePanel {
                 cx.notify();
             }
             Event::SchemaDone {
+                id,
                 truncated,
                 partial,
                 current_schema,
                 databases,
-                ..
             } => {
+                if let Some(current) = self.schema_ids.get(&source) {
+                    if *current != id {
+                        // The answer of an older reading does not replace the one read now.
+                        return;
+                    }
+                    self.schema_ids.remove(&source);
+                }
                 self.schema_loading.remove(&source);
                 self.schema_loaded.insert(source.clone());
                 if let Some(staged) = self.schema_staged.remove(&source) {
@@ -3858,6 +3940,7 @@ impl DatabasePanel {
                 // A helper that has ended answers no schema either.
                 self.schema_loading.remove(&source);
                 self.schema_staged.remove(&source);
+                self.schema_ids.remove(&source);
                 self.forget_databases(&source);
                 // A helper that ends before it answers the connect command refused the attempt.
                 if self.connect_ids.remove(&source).is_some() {
@@ -4394,6 +4477,7 @@ impl DatabasePanel {
             && session.send(Command::Schema { id }).is_ok()
         {
             self.schema_loading.insert(source.clone());
+            self.schema_ids.insert(source.clone(), id);
             // The reading fills its own buffer: the tree keeps the old or cached tables
             // until the new schema is whole.
             self.schema_staged.insert(source.clone(), Vec::new());
@@ -5028,6 +5112,7 @@ impl DatabasePanel {
         self.quotes.remove(&source);
         self.schema_loading.remove(&source);
         self.schema_staged.remove(&source);
+        self.schema_ids.remove(&source);
         // The connection is gone, so its transaction is over: the database rolled it
         // back when the helper ended.
         self.pending.retain(|(known, _), _| known != &source);
@@ -5096,6 +5181,7 @@ impl DatabasePanel {
         let removed = self.sources.remove(index);
         self.disconnect(source.clone(), cx);
         self.tables.remove(&source);
+        self.schema_ids.remove(&source);
         self.errors.remove(&source);
         self.driver_failed.remove(&source);
         self.connect_refused.remove(&source);
@@ -5128,6 +5214,7 @@ impl DatabasePanel {
     fn forget_databases(&mut self, source: &SourceId) {
         self.server_databases.remove(source);
         self.schema_loaded.remove(source);
+        self.schema_ids.remove(source);
         self.database_sessions
             .retain(|(known, _), _| known != source);
         self.database_connect_ids
@@ -5328,6 +5415,7 @@ impl DatabasePanel {
             && session.send(Command::Schema { id }).is_ok()
         {
             self.schema_loading.insert(source.clone());
+            self.schema_ids.insert(source.clone(), id);
             self.schema_staged.insert(source, Vec::new());
         }
         cx.notify();

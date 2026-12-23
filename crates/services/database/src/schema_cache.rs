@@ -75,7 +75,7 @@ pub fn save_schema_cache(
     if let Some(directory) = file.parent() {
         fs::create_dir_all(directory)?;
     }
-    let text = serde_json::to_string_pretty(cache)
+    let text = serde_json::to_string(cache)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let temporary = unique_temporary(&file);
     fs::write(&temporary, text)?;

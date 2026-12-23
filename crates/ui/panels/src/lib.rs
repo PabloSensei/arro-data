@@ -3029,6 +3029,9 @@ mod window_tests_data_search_everywhere;
 mod window_tests_data_consoles_search;
 
 #[cfg(all(test, windows))]
+mod window_tests_palette_cache;
+
+#[cfg(all(test, windows))]
 mod window_tests_data_datagrip;
 
 #[cfg(all(test, windows))]
@@ -3036,6 +3039,9 @@ mod window_tests_data_datagrip_sources;
 
 #[cfg(all(test, windows))]
 mod window_tests_data_consoles_panel;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_consoles_cache;
 
 #[cfg(all(test, windows))]
 mod window_tests_data_run_script;
@@ -3053,10 +3059,16 @@ mod window_tests_data_clear_results;
 mod window_tests_data_schema_cache;
 
 #[cfg(all(test, windows))]
+mod window_tests_data_schema_health;
+
+#[cfg(all(test, windows))]
 mod window_tests_data_paste;
 
 #[cfg(all(test, windows))]
 mod window_tests_data_undo;
+
+#[cfg(all(test, windows))]
+mod window_tests_data_history_memory;
 
 #[cfg(all(test, windows))]
 mod window_tests_data_multi_rows;

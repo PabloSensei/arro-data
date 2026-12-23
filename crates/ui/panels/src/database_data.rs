@@ -5,7 +5,7 @@
 //! through [`DatabasePanel`], which owns the connection and polls the helper, so the
 //! view never waits for a database on the thread that draws it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -52,6 +52,16 @@ const HEADER_GROUP: &str = "database-data-head";
 const NO_KEY_HINT: &str = "The table has no key, so a row cannot be told apart";
 /// How many edits the grid keeps for Undo and Redo.
 const HISTORY_LIMIT: usize = 100;
+/// How much memory the snapshots of Undo and Redo together may hold, in bytes. A single
+/// snapshot larger than this limit is still kept, so that at least one step can be undone.
+const HISTORY_BYTES_LIMIT: usize = 16 * 1024 * 1024;
+
+/// A snapshot of the model before an edit, together with the weight that counts toward
+/// [`HISTORY_BYTES_LIMIT`].
+struct HistoryEntry {
+    model: DataModel,
+    bytes: usize,
+}
 
 /// A question that stands over the tab before it closes or before Submit takes the work of
 /// the console with it.
@@ -301,8 +311,11 @@ pub struct DatabaseDataView {
     key: Vec<usize>,
     model: DataModel,
     /// The models before the edits, oldest first, and the ones Undo took back.
-    undo_stack: Vec<DataModel>,
-    redo_stack: Vec<DataModel>,
+    undo_stack: VecDeque<HistoryEntry>,
+    redo_stack: VecDeque<HistoryEntry>,
+    /// The sum of the weights of the entries of each stack, in bytes.
+    undo_bytes: usize,
+    redo_bytes: usize,
     total: Option<u64>,
     filter: TextField,
     filter_active: bool,
@@ -380,8 +393,10 @@ impl DatabaseDataView {
             source,
             database: None,
             model: DataModel::with_key(table.columns.clone(), key.clone()),
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
+            undo_stack: VecDeque::new(),
+            redo_stack: VecDeque::new(),
+            undo_bytes: 0,
+            redo_bytes: 0,
             key,
             table,
             dialect,
@@ -625,6 +640,36 @@ impl DatabaseDataView {
     #[cfg(all(test, windows))]
     pub(crate) fn can_redo_for_test(&self) -> bool {
         self.can_redo()
+    }
+
+    /// How many steps Undo keeps, for the window tests.
+    #[cfg(all(test, windows))]
+    pub(crate) fn undo_len_for_test(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    /// How many steps Redo keeps, for the window tests.
+    #[cfg(all(test, windows))]
+    pub(crate) fn redo_len_for_test(&self) -> usize {
+        self.redo_stack.len()
+    }
+
+    /// The estimated bytes of the snapshots of Undo, for the window tests.
+    #[cfg(all(test, windows))]
+    pub(crate) fn undo_bytes_for_test(&self) -> usize {
+        self.undo_bytes
+    }
+
+    /// The estimated bytes of the snapshots of Redo, for the window tests.
+    #[cfg(all(test, windows))]
+    pub(crate) fn redo_bytes_for_test(&self) -> usize {
+        self.redo_bytes
+    }
+
+    /// The byte limit of the history, for the window tests.
+    #[cfg(all(test, windows))]
+    pub(crate) fn history_bytes_limit_for_test() -> usize {
+        HISTORY_BYTES_LIMIT
     }
 
     /// The number that the row at `row` shows, for the window tests.
@@ -1209,6 +1254,46 @@ impl DatabaseDataView {
     fn clear_history(&mut self) {
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.undo_bytes = 0;
+        self.redo_bytes = 0;
+    }
+
+    /// Drops the oldest undo snapshots until `incoming` fits in both the step and the byte
+    /// limit. A stack that is empty takes the snapshot whatever its size, so one oversized
+    /// step still leaves an Undo to take back.
+    fn trim_undo(&mut self, incoming: usize) {
+        while !self.undo_stack.is_empty()
+            && (self.undo_stack.len() >= HISTORY_LIMIT
+                || self.undo_bytes.saturating_add(incoming) > HISTORY_BYTES_LIMIT)
+        {
+            if let Some(old) = self.undo_stack.pop_front() {
+                self.undo_bytes = self.undo_bytes.saturating_sub(old.bytes);
+            }
+        }
+    }
+
+    /// Drops the oldest redo snapshots until `incoming` fits in both limits.
+    fn trim_redo(&mut self, incoming: usize) {
+        while !self.redo_stack.is_empty()
+            && (self.redo_stack.len() >= HISTORY_LIMIT
+                || self.redo_bytes.saturating_add(incoming) > HISTORY_BYTES_LIMIT)
+        {
+            if let Some(old) = self.redo_stack.pop_front() {
+                self.redo_bytes = self.redo_bytes.saturating_sub(old.bytes);
+            }
+        }
+    }
+
+    fn push_undo(&mut self, model: DataModel, bytes: usize) {
+        self.trim_undo(bytes);
+        self.undo_bytes = self.undo_bytes.saturating_add(bytes);
+        self.undo_stack.push_back(HistoryEntry { model, bytes });
+    }
+
+    fn push_redo(&mut self, model: DataModel, bytes: usize) {
+        self.trim_redo(bytes);
+        self.redo_bytes = self.redo_bytes.saturating_add(bytes);
+        self.redo_stack.push_back(HistoryEntry { model, bytes });
     }
 
     /// Keeps `before` as the step that Undo takes back when the edit changed the model. An
@@ -1217,11 +1302,10 @@ impl DatabaseDataView {
         if self.model == before {
             return;
         }
-        if self.undo_stack.len() >= HISTORY_LIMIT {
-            self.undo_stack.remove(0);
-        }
-        self.undo_stack.push(before);
+        let bytes = before.approx_bytes();
+        self.push_undo(before, bytes);
         self.redo_stack.clear();
+        self.redo_bytes = 0;
     }
 
     fn undo(&mut self, cx: &mut Context<Self>) {
@@ -1231,14 +1315,13 @@ impl DatabaseDataView {
         if self.editing.is_some() || self.is_read_only() {
             return;
         }
-        let Some(previous) = self.undo_stack.pop() else {
+        let Some(previous) = self.undo_stack.pop_back() else {
             return;
         };
-        let current = std::mem::replace(&mut self.model, previous);
-        if self.redo_stack.len() >= HISTORY_LIMIT {
-            self.redo_stack.remove(0);
-        }
-        self.redo_stack.push(current);
+        self.undo_bytes = self.undo_bytes.saturating_sub(previous.bytes);
+        let current = std::mem::replace(&mut self.model, previous.model);
+        let bytes = current.approx_bytes();
+        self.push_redo(current, bytes);
         self.after_history_step("Undone.", cx);
     }
 
@@ -1249,14 +1332,13 @@ impl DatabaseDataView {
         if self.editing.is_some() || self.is_read_only() {
             return;
         }
-        let Some(next) = self.redo_stack.pop() else {
+        let Some(next) = self.redo_stack.pop_back() else {
             return;
         };
-        let current = std::mem::replace(&mut self.model, next);
-        if self.undo_stack.len() >= HISTORY_LIMIT {
-            self.undo_stack.remove(0);
-        }
-        self.undo_stack.push(current);
+        self.redo_bytes = self.redo_bytes.saturating_sub(next.bytes);
+        let current = std::mem::replace(&mut self.model, next.model);
+        let bytes = current.approx_bytes();
+        self.push_undo(current, bytes);
         self.after_history_step("Redone.", cx);
     }
 
@@ -1422,9 +1504,9 @@ impl DatabaseDataView {
             cx.notify();
             return;
         }
-        let before = self.model.clone();
-        match self.model.paste_cells(row, column, &block) {
-            Ok(()) => {
+        match self.model.with_paste_cells(row, column, &block) {
+            Ok(next) => {
+                let before = std::mem::replace(&mut self.model, next);
                 self.remember_change(before);
                 let end = (row + block.len() - 1, column + width - 1);
                 self.anchor = Some((row, column));

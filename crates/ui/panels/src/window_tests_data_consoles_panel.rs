@@ -388,7 +388,7 @@ fn the_consoles_panel_lists_open_consoles_marks_the_active_one_and_switches_tabs
     );
 
     fs::remove_dir_all(state.join("database").join("console")).unwrap();
-    panel_view.update(cx, |_, cx| cx.notify());
+    database.update(cx, |_, cx| cx.notify());
     draw(cx, window);
     assert!(
         panel_view

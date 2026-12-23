@@ -2,6 +2,9 @@
 //! the active tab marked. A click switches the window to that console or opens its tab.
 //! The toolbar creates a console and opens the DataGrip import window.
 
+#[cfg(test)]
+use std::cell::Cell;
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 
@@ -51,6 +54,9 @@ pub struct DatabaseConsolesPanel {
     focus: FocusHandle,
     scroll: ScrollHandle,
     filter: TextField,
+    entries_cache: RefCell<Option<Vec<ConsoleEntry>>>,
+    #[cfg(test)]
+    cache_builds: Cell<usize>,
     _workspace: Option<Subscription>,
     _database: Subscription,
 }
@@ -65,10 +71,16 @@ impl DatabaseConsolesPanel {
         let observed_workspace = workspace.clone();
         let observed_database = database.clone();
         cx.new(|cx| {
-            let workspace_subscription = observed_workspace
-                .upgrade()
-                .map(|workspace| cx.observe(&workspace, |_, _, cx| cx.notify()));
-            let database_subscription = cx.observe(&observed_database, |_, _, cx| cx.notify());
+            let workspace_subscription = observed_workspace.upgrade().map(|workspace| {
+                cx.observe(&workspace, |this: &mut Self, _, cx| {
+                    this.entries_cache.replace(None);
+                    cx.notify();
+                })
+            });
+            let database_subscription = cx.observe(&observed_database, |this: &mut Self, _, cx| {
+                this.entries_cache.replace(None);
+                cx.notify();
+            });
             Self {
                 workspace,
                 database,
@@ -76,6 +88,9 @@ impl DatabaseConsolesPanel {
                 focus: cx.focus_handle(),
                 scroll: ScrollHandle::new(),
                 filter: TextField::default(),
+                entries_cache: RefCell::new(None),
+                #[cfg(test)]
+                cache_builds: Cell::new(0),
                 _workspace: workspace_subscription,
                 _database: database_subscription,
             }
@@ -87,7 +102,20 @@ impl DatabaseConsolesPanel {
     }
 
     /// Every console file of every source, with the open ones and the active tab marked.
+    /// The snapshot is cached until the workspace or the database panel notifies.
     fn all_entries(&self, cx: &App) -> Vec<ConsoleEntry> {
+        let cached = self.entries_cache.borrow().clone();
+        if let Some(entries) = cached {
+            return entries;
+        }
+        let entries = self.build_entries(cx);
+        #[cfg(test)]
+        self.cache_builds.set(self.cache_builds.get() + 1);
+        self.entries_cache.replace(Some(entries.clone()));
+        entries
+    }
+
+    fn build_entries(&self, cx: &App) -> Vec<ConsoleEntry> {
         let database = self.database.read(cx);
         let consoles = database::list_all_consoles(&self.state_dir, &database.sources());
         let (open_tabs, active_path) = match self.workspace.upgrade() {
@@ -174,6 +202,12 @@ impl DatabaseConsolesPanel {
     #[cfg(test)]
     pub(crate) fn filter_for_test(&self) -> &str {
         &self.filter.text
+    }
+
+    /// How many times the panel scanned the consoles for its cached snapshot.
+    #[cfg(test)]
+    pub(crate) fn cache_builds_for_test(&self) -> usize {
+        self.cache_builds.get()
     }
 
     fn clear_filter(&mut self, cx: &mut Context<Self>) {

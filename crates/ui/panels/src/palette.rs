@@ -894,9 +894,28 @@ pub struct Palette {
     preview_open: bool,
     /// The state folder that remembers the button.
     store: Option<Arc<store::Store>>,
+    /// The database objects of the Database tool, built lazily on the first query of this popup.
+    database_cache: Option<Vec<database::ObjectEntry>>,
+    /// The SQL consoles of the Database tool, built lazily on the first query of this popup.
+    console_cache: Option<Vec<CachedConsole>>,
     /// How many times the popup asked the window for a frame, for a test of typing.
     #[cfg(test)]
     pub(crate) frames_asked: usize,
+    /// How many times the database objects were built for this popup, for tests.
+    #[cfg(test)]
+    database_cache_builds: usize,
+    /// How many times the SQL consoles were built for this popup, for tests.
+    #[cfg(test)]
+    console_cache_builds: usize,
+}
+
+/// A console of the Database tool as Search Everywhere reads it, with the name of its source
+/// and whether its file is open in a tab at the time the popup built its snapshot.
+#[derive(Clone)]
+struct CachedConsole {
+    file: database::ConsoleFile,
+    source_name: String,
+    open: bool,
 }
 
 impl Palette {
@@ -1065,8 +1084,14 @@ impl Palette {
                 preview,
                 preview_open,
                 store,
+                database_cache: None,
+                console_cache: None,
                 #[cfg(test)]
                 frames_asked: 0,
+                #[cfg(test)]
+                database_cache_builds: 0,
+                #[cfg(test)]
+                console_cache_builds: 0,
             };
             palette.refresh(cx);
             palette
@@ -1444,12 +1469,24 @@ impl Palette {
 
     /// The database objects of the Database tool that match the query of Search Everywhere,
     /// grouped under "Database" in All. A window without the tool has no such rows.
-    fn database_rows(&self, query: &str, limit: usize, cx: &App) -> Vec<RowData> {
-        let Some(active) = cx.try_global::<crate::database_panel::ActiveDatabase>() else {
+    fn database_rows(&mut self, query: &str, limit: usize, cx: &App) -> Vec<RowData> {
+        if cx
+            .try_global::<crate::database_panel::ActiveDatabase>()
+            .is_none()
+        {
             return Vec::new();
-        };
-        let entries = active.0.read_with(cx, |panel, _| panel.object_entries());
-        database::search_database_objects(&entries, query, None, limit)
+        }
+        if self.database_cache.is_none() {
+            let active = cx.global::<crate::database_panel::ActiveDatabase>();
+            let entries = active.0.read_with(cx, |panel, _| panel.object_entries());
+            self.database_cache = Some(entries);
+            #[cfg(test)]
+            {
+                self.database_cache_builds += 1;
+            }
+        }
+        let entries = self.database_cache.as_deref().unwrap_or(&[]);
+        database::search_database_objects(entries, query, None, limit)
             .into_iter()
             .map(|found| RowData {
                 title: found.entry.name.clone(),
@@ -1467,7 +1504,7 @@ impl Palette {
     /// The SQL consoles of the Database tool that match the query of Search Everywhere,
     /// grouped under "SQL Consoles" in All. The query matches the name of the console and
     /// the name of its source. A window without the tool has no such rows.
-    fn console_rows(&self, query: &str, limit: usize, cx: &App) -> Vec<RowData> {
+    fn console_rows(&mut self, query: &str, limit: usize, cx: &App) -> Vec<RowData> {
         let Some(active) = cx.try_global::<crate::database_panel::ActiveDatabase>() else {
             return Vec::new();
         };
@@ -1475,34 +1512,55 @@ impl Palette {
         if query.is_empty() || limit == 0 {
             return Vec::new();
         }
-        let consoles = active.0.read_with(cx, |panel, _| {
-            panel
-                .console_files()
-                .into_iter()
-                .map(|file| {
-                    let source_name = panel.source_title(&file.source);
-                    (file, source_name)
-                })
-                .collect::<Vec<_>>()
-        });
-        let open_tabs: HashSet<PathBuf> = self
-            .workspace
-            .upgrade()
-            .map(|workspace| {
-                workspace
-                    .read(cx)
-                    .open_tabs()
+        if self.console_cache.is_none() {
+            let files = active.0.read_with(cx, |panel, _| {
+                panel
+                    .console_files()
                     .into_iter()
-                    .flatten()
-                    .map(|path| ::platform::path_key(&path))
-                    .collect()
-            })
-            .unwrap_or_default();
+                    .map(|file| {
+                        let source_name = panel.source_title(&file.source);
+                        (file, source_name)
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let open_tabs: HashSet<PathBuf> = self
+                .workspace
+                .upgrade()
+                .map(|workspace| {
+                    workspace
+                        .read(cx)
+                        .open_tabs()
+                        .into_iter()
+                        .flatten()
+                        .map(|path| ::platform::path_key(&path))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let consoles = files
+                .into_iter()
+                .map(|(file, source_name)| CachedConsole {
+                    open: open_tabs.contains(&::platform::path_key(&file.path)),
+                    file,
+                    source_name,
+                })
+                .collect();
+            self.console_cache = Some(consoles);
+            #[cfg(test)]
+            {
+                self.console_cache_builds += 1;
+            }
+        }
+        let consoles = self.console_cache.as_deref().unwrap_or(&[]);
         let mut found: Vec<(u32, RowData)> = consoles
-            .into_iter()
-            .filter_map(|(file, source_name)| {
+            .iter()
+            .filter_map(|console| {
+                let CachedConsole {
+                    file,
+                    source_name,
+                    open,
+                } = console;
                 let by_title = database::smart_match(&file.name, query);
-                let by_source = database::smart_match(&source_name, query);
+                let by_source = database::smart_match(source_name, query);
                 let (score, positions) = match (by_title, by_source) {
                     (Some(title), Some(source)) if source.score > title.score => {
                         (source.score, Vec::new())
@@ -1511,16 +1569,15 @@ impl Palette {
                     (None, Some(source)) => (source.score, Vec::new()),
                     (None, None) => return None,
                 };
-                let open = open_tabs.contains(&::platform::path_key(&file.path));
-                let detail = if open {
+                let detail = if *open {
                     format!("{source_name} · open")
                 } else {
-                    source_name
+                    source_name.clone()
                 };
                 Some((
                     score,
                     RowData {
-                        title: file.name,
+                        title: file.name.clone(),
                         detail,
                         icon: "fileTypes/sql",
                         shortcut: None,
@@ -1528,8 +1585,8 @@ impl Palette {
                         toggle: None,
                         matched: positions,
                         item: Some(Item::Console {
-                            source: file.source,
-                            path: file.path,
+                            source: file.source.clone(),
+                            path: file.path.clone(),
                         }),
                     },
                 ))
@@ -2210,6 +2267,18 @@ impl Palette {
             .iter()
             .map(|row| (row.title.clone(), row.detail.clone()))
             .collect()
+    }
+
+    /// How many times this popup built the database object snapshot, for tests.
+    #[cfg(test)]
+    pub(crate) fn database_cache_builds_for_test(&self) -> usize {
+        self.database_cache_builds
+    }
+
+    /// How many times this popup built the SQL console snapshot, for tests.
+    #[cfg(test)]
+    pub(crate) fn console_cache_builds_for_test(&self) -> usize {
+        self.console_cache_builds
     }
 
     /// The names of the rows with the character positions the query matched, for tests.

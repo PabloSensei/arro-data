@@ -42,7 +42,7 @@
 </p>
 
 > [!NOTE]
-> **Arro Data `0.9.0`** adds **Edit** for saved queries (rename or move a library query into another folder while keeping its id), lists every SQL console of every source under **SQL Consoles** in **Search Everywhere** on `Double Shift` (matching by console or source name; `Enter` opens a closed console or switches to an open one), and extends data grid selection with **multi-row Delete/Clone** for rows selected by their numbers (`Shift+click`, drag, or the corner), as one undo step. Undo/Redo, the execute setting, and DataGrip import improvements from 0.8.0 remain included. Bug reports and feedback are welcome.
+> **Arro Data `0.9.1`** is a reliability and performance audit release: schema reading errors no longer leave **Reading the schema…** stuck and keep cached tables; connections appear immediately at startup while schema caches load in the background as compact JSON; Undo/Redo memory is capped (100 steps / 16 MiB) and clipboard paste clones the data model once; Search Everywhere caches database objects and consoles across keystrokes; the **SQL Consoles** panel reuses its snapshot until connections or tabs change. Saved query editing, SQL Consoles search, and multi-row Delete/Clone from 0.9.0 remain included. Bug reports and feedback are welcome.
 
 ## Why Arro Data
 

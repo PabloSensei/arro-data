@@ -167,6 +167,15 @@ fn the_cached_schema_survives_a_restart_and_shows_at_once(cx: &mut TestAppContex
     panel.update(cx, |panel, _| {
         panel.set_support_for_test(StandIn::support("data-schema-cache-restart-support"));
     });
+    // The schema cache is read in the background once the sources are on screen.
+    wait_for_signal(cx, "the cached schema of the source", |cx| {
+        panel.read_with(cx, |panel, _| {
+            panel
+                .tables(&SourceId::new(SOURCE))
+                .iter()
+                .any(|table| table.name == "OWNERS")
+        })
+    });
     draw(cx, window);
 
     click(cx, window, "database-source-owners-chevron");
